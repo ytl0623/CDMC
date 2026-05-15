@@ -23,14 +23,17 @@ def calculate_psnr(img1, img2):
 
 def main():
     # 設定資料夾相對路徑 (請確保在正確的工作目錄下執行腳本)
-    dir_bmpout = r".\BMPout"
-    dir_cdmc = r".\CDMC"
+    dir_bmpout = r"./BMPout"
+    dir_cdmc = r"./CDMC"
+    print(dir_bmpout)
+    print(dir_cdmc)
+    print("\n")
 
     # 指定要計算的數值與顏色前綴
     values = [20, 32, 64, 96, 128, 192, 224]
     
     # 若您也需要比對 R、G、W，可以將列表改為 ['B', 'G', 'R', 'W']
-    colors = ['B'] 
+    colors = ['G'] 
 
     # 印出表格標頭
     print(f"{'BMPout 檔案':<15} | {'CDMC 檔案':<25} | {'PSNR (dB)':<10}")
