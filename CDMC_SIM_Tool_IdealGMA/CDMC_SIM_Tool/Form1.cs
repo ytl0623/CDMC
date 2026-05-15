@@ -614,8 +614,10 @@ namespace CDMC_SIM_Tool {
                 int row = idx / COL;
                 int col = idx % COL;
 
-                ColorMatrix[row, col, index, 1] = float.Parse(csvdata[row + 2, col]);
-                ColorMatrix[row, col, index, 0] = float.Parse(csvdata[row + ROW + 3, col]);
+
+                // swap 0.1
+                ColorMatrix[row, col, index, 0] = float.Parse(csvdata[row + 2, col]);
+                ColorMatrix[row, col, index, 1] = float.Parse(csvdata[row + ROW + 3, col]);
                 ColorMatrix[row, col, index, 2] = float.Parse(csvdata[row + (2 * ROW) + 4, col]);
                 ColorMatrix[row, col, index, 3] = ColorMatrix[row, col, index, 0] / (ColorMatrix[row, col, index, 0] + ColorMatrix[row, col, index, 1] + ColorMatrix[row, col, index, 2]);
                 ColorMatrix[row, col, index, 4] = ColorMatrix[row, col, index, 1] / (ColorMatrix[row, col, index, 0] + ColorMatrix[row, col, index, 1] + ColorMatrix[row, col, index, 2]);
