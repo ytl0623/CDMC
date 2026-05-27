@@ -1709,14 +1709,22 @@ namespace Function_test
         {
             try
             {
-                // ---- 0. 檢查分群結果 ----
+                // ---- 0. 確保 Clustering 結果存在 ----
+                //      若記憶體沒有，嘗試從 CSV 讀回；都沒有才跳錯
                 if (R_Index == null || G_Index == null || B_Index == null ||
                     R_Rule == null || G_Rule == null || B_Rule == null)
                 {
-                    MessageBox.Show("尚未有 Clustering 結果，請先執行分群。", "CDMC Render");
-                    return;
+                    if (!TryLoadClusteringFromCsv())
+                    {
+                        MessageBox.Show(
+                            "尚未有 Clustering 結果。\r\n\r\n" +
+                            "請先執行分群，或選擇 6 張 CSV 檔載入。",
+                            "CDMC Render");
+                        return;
+                    }
                 }
 
+                DumpRuleLayout();
                 if (blocksize_H.SelectedItem == null || blocksize_W.SelectedItem == null)
                 {
                     MessageBox.Show("請先選擇 Block Height / Block Width。", "CDMC Render");
@@ -1728,14 +1736,14 @@ namespace Function_test
 
                 // ---- 1. 取得 7 個 level 邊界 (8-bit, 對應 Rule 表的 7 欄組) ----
                 int[] levelArr = new int[]
-                {
-                    int.Parse(level1.Text),
-                    int.Parse(level2.Text),
-                    int.Parse(level3.Text),
-                    int.Parse(level4.Text),
-                    int.Parse(level5.Text),
-                    int.Parse(level6.Text),
-                    int.Parse(level7.Text)
+{
+                    int.Parse(textBox9.Text),   // CDMC Gray Level 1st (預設 20)
+                    int.Parse(textBox8.Text),   // CDMC Gray Level 2nd (預設 32)
+                    int.Parse(textBox3.Text),   // CDMC Gray Level 3rd (預設 64)
+                    int.Parse(textBox6.Text),   // CDMC Gray Level 4th (預設 96)
+                    int.Parse(textBox5.Text),   // CDMC Gray Level 5th (預設 128)
+                    int.Parse(textBox2.Text),   // CDMC Gray Level 6th (預設 192)
+                    int.Parse(textBox1.Text)    // CDMC Gray Level 7th (預設 224)
                 };
 
                 // 確認 level 嚴格遞增，否則內插會除以零
@@ -1746,7 +1754,7 @@ namespace Function_test
                             $"Level 設定必須嚴格遞增。Level{i} = {levelArr[i - 1]}, " +
                             $"Level{i + 1} = {levelArr[i]}");
                 }
-
+                DumpLevelArr(levelArr);
                 // ---- 2. 選輸出資料夾 ----
                 string outFolder;
                 using (FolderBrowserDialog fbd = new FolderBrowserDialog())
@@ -1794,6 +1802,281 @@ namespace Function_test
                 Cursor = Cursors.Default;
                 MessageBox.Show(ex.Message, "CDMC Render Error");
             }
+        }
+
+        /// <summary>
+        /// 嘗試從 CSV 讀回 Clustering 結果。
+        /// 讀檔成功會把 R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule 填好。
+        /// </summary>
+        private bool TryLoadClusteringFromCsv()
+        {
+            // 跳 OpenFileDialog 讓使用者挑「其中一張」CSV，自動推算其他 5 張
+            string anchorPath;
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Select any clustering CSV (will auto-detect the other 5)";
+                dialog.Filter = "Clustering CSV|*_R_Index.csv;*_G_Index.csv;*_B_Index.csv;" +
+                                "*_R_Rule.csv;*_G_Rule.csv;*_B_Rule.csv|All CSV|*.csv";
+                dialog.Multiselect = false;
+
+                if (dialog.ShowDialog() != DialogResult.OK)
+                    return false;
+
+                anchorPath = dialog.FileName;
+            }
+
+            // 從檔名反推 baseName (拿掉 _R_Index / _G_Rule 等尾巴)
+            string dir = Path.GetDirectoryName(anchorPath);
+            string fileName = Path.GetFileNameWithoutExtension(anchorPath);
+
+            string[] suffixes = {
+        "_R_Index", "_G_Index", "_B_Index",
+        "_R_Rule",  "_G_Rule",  "_B_Rule"
+    };
+
+            string baseName = fileName;
+            foreach (string s in suffixes)
+            {
+                if (fileName.EndsWith(s, StringComparison.OrdinalIgnoreCase))
+                {
+                    baseName = fileName.Substring(0, fileName.Length - s.Length);
+                    break;
+                }
+            }
+
+            // 算出 6 張預期路徑
+            string rIdxPath = Path.Combine(dir, baseName + "_R_Index.csv");
+            string gIdxPath = Path.Combine(dir, baseName + "_G_Index.csv");
+            string bIdxPath = Path.Combine(dir, baseName + "_B_Index.csv");
+            string rRulePath = Path.Combine(dir, baseName + "_R_Rule.csv");
+            string gRulePath = Path.Combine(dir, baseName + "_G_Rule.csv");
+            string bRulePath = Path.Combine(dir, baseName + "_B_Rule.csv");
+
+            // 確認 6 張都在
+            string[] required = { rIdxPath, gIdxPath, bIdxPath, rRulePath, gRulePath, bRulePath };
+            var missing = required.Where(p => !File.Exists(p)).ToList();
+            if (missing.Count > 0)
+            {
+                MessageBox.Show(
+                    "缺少以下 CSV：\r\n\r\n" + string.Join("\r\n", missing),
+                    "Load Clustering CSV");
+                return false;
+            }
+
+            // 讀檔
+            try
+            {
+                int[,] rIdx = LoadIntTableFromCsv(rIdxPath);
+                int[,] gIdx = LoadIntTableFromCsv(gIdxPath);
+                int[,] bIdx = LoadIntTableFromCsv(bIdxPath);
+                int[,] rRule = LoadIntTableFromCsv(rRulePath);
+                int[,] gRule = LoadIntTableFromCsv(gRulePath);
+                int[,] bRule = LoadIntTableFromCsv(bRulePath);
+
+                // 基本一致性檢查
+                if (rIdx.GetLength(0) != gIdx.GetLength(0) || rIdx.GetLength(1) != gIdx.GetLength(1) ||
+                    rIdx.GetLength(0) != bIdx.GetLength(0) || rIdx.GetLength(1) != bIdx.GetLength(1))
+                    throw new Exception("R/G/B Index 尺寸不一致。");
+
+                if (rRule.GetLength(1) != 21 || gRule.GetLength(1) != 21 || bRule.GetLength(1) != 21)
+                    throw new Exception($"Rule 欄數必須為 21，實際 R={rRule.GetLength(1)}, " +
+                                        $"G={gRule.GetLength(1)}, B={bRule.GetLength(1)}");
+
+                // 一切 OK 才覆寫
+                R_Index = rIdx;
+                G_Index = gIdx;
+                B_Index = bIdx;
+                R_Rule = rRule;
+                G_Rule = gRule;
+                B_Rule = bRule;
+
+                Console.WriteLine(
+                    $"[TryLoadClusteringFromCsv] Loaded from baseName={baseName}\r\n" +
+                    $"  R_Index = {rIdx.GetLength(0)} x {rIdx.GetLength(1)}\r\n" +
+                    $"  R_Rule  = {rRule.GetLength(0)} x {rRule.GetLength(1)}");
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("讀取 CSV 失敗：\r\n" + ex.Message, "Load Clustering CSV");
+                // 不要保留半套資料，免得後面 render 出錯訊息更難追
+                R_Index = G_Index = B_Index = null;
+                R_Rule = G_Rule = B_Rule = null;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 讀一張 int 矩陣 CSV。容忍：
+        ///   1. 開頭/結尾空白
+        ///   2. 結尾有空欄（trailing comma）
+        ///   3. 完全空白行（跳過）
+        ///   4. 各 row 寬度不同（取最長那行的欄數，缺的補 0）
+        /// </summary>
+        private int[,] LoadIntTableFromCsv(string path)
+        {
+            var rows = new List<int[]>();
+            int maxCols = 0;
+
+            using (StreamReader sr = new StreamReader(path, Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    string[] tokens = line.Split(',');
+                    var row = new List<int>(tokens.Length);
+
+                    foreach (string t in tokens)
+                    {
+                        string s = t.Trim();
+                        if (s.Length == 0) continue;  // 容忍 trailing comma
+                        if (!int.TryParse(s, out int v))
+                            throw new Exception($"CSV parse error in {Path.GetFileName(path)}: '{t}' 不是整數");
+                        row.Add(v);
+                    }
+
+                    if (row.Count == 0) continue;
+
+                    rows.Add(row.ToArray());
+                    if (row.Count > maxCols) maxCols = row.Count;
+                }
+            }
+
+            if (rows.Count == 0)
+                throw new Exception($"CSV 為空：{Path.GetFileName(path)}");
+
+            int[,] table = new int[rows.Count, maxCols];
+            for (int r = 0; r < rows.Count; r++)
+                for (int c = 0; c < rows[r].Length; c++)
+                    table[r, c] = rows[r][c];
+
+            return table;
+        }
+        private void DumpLevelArr(int[] levelArr)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("===== levelArr dump =====");
+            sb.AppendLine($"levelArr.Length = {levelArr.Length}");
+            sb.AppendLine();
+
+            sb.Append("lvIdx :");
+            for (int i = 0; i < levelArr.Length; i++) sb.AppendFormat(" {0,4}", i);
+            sb.AppendLine();
+
+            sb.Append("level :");
+            for (int i = 0; i < levelArr.Length; i++) sb.AppendFormat(" {0,4}", levelArr[i]);
+            sb.AppendLine();
+
+            sb.AppendLine();
+            sb.AppendLine("-- 對應 UI 欄位 --");
+            sb.AppendLine($"Level1 (lvIdx=0) = {levelArr[0]}");
+            sb.AppendLine($"Level2 (lvIdx=1) = {levelArr[1]}");
+            sb.AppendLine($"Level3 (lvIdx=2) = {levelArr[2]}");
+            sb.AppendLine($"Level4 (lvIdx=3) = {levelArr[3]}");
+            sb.AppendLine($"Level5 (lvIdx=4) = {levelArr[4]}");
+            sb.AppendLine($"Level6 (lvIdx=5) = {levelArr[5]}");
+            sb.AppendLine($"Level7 (lvIdx=6) = {levelArr[6]}");
+
+            sb.AppendLine();
+            sb.AppendLine("-- 對照 CDMC_FixedGrayLevels --");
+            int[] tests = { 20, 32, 64, 96, 128, 192, 224 };
+            foreach (int g in tests)
+            {
+                string hit = "(in-between, 走 lerp)";
+                for (int i = 0; i < levelArr.Length; i++)
+                {
+                    if (g == levelArr[i])
+                    {
+                        hit = $"= Level{i + 1} (lvIdx={i}, 精確命中)";
+                        break;
+                    }
+                }
+                if (g < levelArr[0]) hit = $"< Level1 ({levelArr[0]})，走 Seg 2";
+                if (g > levelArr[levelArr.Length - 1]) hit = $"> Level7 ({levelArr[levelArr.Length - 1]})，走 Seg 9";
+                sb.AppendLine($"gray={g,4}  →  {hit}");
+            }
+
+            sb.AppendLine("=========================");
+
+            Console.WriteLine(sb.ToString());
+
+            // 同時寫檔，避免 Console 看不到
+            string path = System.IO.Path.Combine(Application.StartupPath, "level_arr_dump.txt");
+            System.IO.File.WriteAllText(path, sb.ToString());
+        }
+        private void DumpRuleLayout()
+        {
+            // 從 R_Index 找一個實際被用到、且非 0 的 cluster id
+            // (cluster 0 通常是 padding 或 background，rule 全 0 看不出 layout)
+            int targetCluster = -1;
+            int rows = R_Index.GetLength(0);
+            int cols = R_Index.GetLength(1);
+
+            for (int y = 0; y < rows && targetCluster < 0; y++)
+                for (int x = 0; x < cols && targetCluster < 0; x++)
+                    if (R_Index[y, x] > 0)
+                        targetCluster = R_Index[y, x];
+
+            if (targetCluster < 0)
+            {
+                Console.WriteLine("[DumpRuleLayout] 找不到非 0 的 cluster id");
+                return;
+            }
+
+            if (targetCluster >= R_Rule.GetLength(0))
+            {
+                Console.WriteLine($"[DumpRuleLayout] cluster id {targetCluster} 超出 R_Rule 範圍");
+                return;
+            }
+
+            Console.WriteLine("===== R_Rule layout dump =====");
+            Console.WriteLine($"R_Rule shape = {R_Rule.GetLength(0)} x {R_Rule.GetLength(1)}");
+            Console.WriteLine($"Inspecting cluster id = {targetCluster}");
+            Console.WriteLine();
+
+            // 一次印完 21 欄，方便整體比對
+            var sb = new System.Text.StringBuilder();
+            sb.Append("col   :");
+            for (int c = 0; c < 21; c++) sb.AppendFormat(" {0,4}", c);
+            Console.WriteLine(sb.ToString());
+
+            sb.Clear();
+            sb.Append("value :");
+            for (int c = 0; c < 21; c++) sb.AppendFormat(" {0,4}", R_Rule[targetCluster, c]);
+            Console.WriteLine(sb.ToString());
+
+            Console.WriteLine();
+
+            // Layout A 假設: 7 欄 rr | 7 欄 rg | 7 欄 rb
+            Console.WriteLine("-- Layout A 解讀: [rr × 7][rg × 7][rb × 7] --");
+            Console.Write("rr (col 0..6)   :");
+            for (int c = 0; c < 7; c++) Console.Write($" {R_Rule[targetCluster, c],4}");
+            Console.WriteLine();
+            Console.Write("rg (col 7..13)  :");
+            for (int c = 7; c < 14; c++) Console.Write($" {R_Rule[targetCluster, c],4}");
+            Console.WriteLine();
+            Console.Write("rb (col 14..20) :");
+            for (int c = 14; c < 21; c++) Console.Write($" {R_Rule[targetCluster, c],4}");
+            Console.WriteLine();
+
+            Console.WriteLine();
+
+            // Layout B 假設: L1(r,g,b) | L2(r,g,b) | ... | L7(r,g,b)
+            Console.WriteLine("-- Layout B 解讀: [L1.rgb][L2.rgb]...[L7.rgb] --");
+            for (int lv = 0; lv < 7; lv++)
+            {
+                int baseCol = lv * 3;
+                Console.WriteLine(
+                    $"L{lv + 1} (col {baseCol}..{baseCol + 2}): " +
+                    $"r={R_Rule[targetCluster, baseCol],4}  " +
+                    $"g={R_Rule[targetCluster, baseCol + 1],4}  " +
+                    $"b={R_Rule[targetCluster, baseCol + 2],4}");
+            }
+
+            Console.WriteLine("==============================");
         }
 
         private Bitmap[] CDMC_RenderOneGraySplitted(
@@ -2017,6 +2300,11 @@ namespace Function_test
         }
 
         private void level1_TextChanged(object sender, EventArgs e)
+        {
+
+        }
+
+        private void textBox9_TextChanged(object sender, EventArgs e)
         {
 
         }
