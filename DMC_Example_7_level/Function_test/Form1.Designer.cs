@@ -1658,6 +1658,7 @@
             this.textBox9.TabIndex = 8;
             this.textBox9.Text = "20";
             this.textBox9.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
+            this.textBox9.TextChanged += new System.EventHandler(this.textBox9_TextChanged);
             // 
             // openFileDialog1
             // 

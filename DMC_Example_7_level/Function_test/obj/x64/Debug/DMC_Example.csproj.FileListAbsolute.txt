@@ -207,3 +207,4 @@ C:\Users\mini_pc1\Desktop\canliu\backup\CDMC\DMC_Example_7_level\Function_test\b
 C:\Users\mini_pc1\Desktop\canliu\backup\CDMC\DMC_Example_7_level\Function_test\obj\x64\Debug\DMC_Exam.AAD89896.Up2Date
 C:\Users\mini_pc1\Desktop\canliu\backup\CDMC\DMC_Example_7_level\Function_test\obj\x64\Debug\Function_test.exe
 C:\Users\mini_pc1\Desktop\canliu\backup\CDMC\DMC_Example_7_level\Function_test\obj\x64\Debug\Function_test.pdb
+C:\Users\mini_pc1\Desktop\canliu\backup\CDMC\DMC_Example_7_level\Function_test\obj\x64\Debug\Function_test.exe.config
