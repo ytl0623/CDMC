@@ -28,7 +28,7 @@ sudo ./my_read_bin
 
 // MX25L 系列 3-byte Address QSPI 讀取指令
 #define CMD_QUAD_READ_6B  0x6B        // 1-1-4 mode: 指令(1)+地址(3)+Dummy(1)
-#define FLASH_SIZE        0x1000000   // 16MB (128Mb)
+#define FLASH_SIZE        0x800000
 #define CHUNK_SIZE        32768       // 每次讀取 32KB
 
 int main(void) {
