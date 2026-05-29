@@ -60,7 +60,7 @@ int main(int argc, char *argv[]) {
     // --- 0. 檢查參數 ---
     if (argc < 2) {
         printf("用法: %s <檔案.bin>\n", argv[0]);
-        return -1;
+        return 1;
     }
     const char *filename = argv[1];
 
@@ -68,7 +68,7 @@ int main(int argc, char *argv[]) {
     FILE *fp = fopen(filename, "rb");
     if (!fp) {
         printf("無法開啟檔案: %s\n", filename);
-        return -1;
+        return 1;
     }
 
     fseek(fp, 0, SEEK_END);
@@ -78,13 +78,13 @@ int main(int argc, char *argv[]) {
     if (file_size <= 0) {
         printf("檔案為空或讀取大小失敗！\n");
         fclose(fp);
-        return -1;
+        return 1;
     }
     if (file_size > FLASH_TOTAL_BYTES) {
         printf("檔案大小 (%ld bytes) 超過 Flash 容量 (%d bytes)！\n",
                file_size, FLASH_TOTAL_BYTES);
         fclose(fp);
-        return -1;
+        return 1;
     }
 
     // 計算所需頁數 (不足一頁也算一頁)
@@ -96,7 +96,7 @@ int main(int argc, char *argv[]) {
     if (!file_data) {
         printf("記憶體配置失敗！\n");
         fclose(fp);
-        return -1;
+        return 1;
     }
     for (uint32_t i = 0; i < total_bytes; i++) file_data[i] = ERASED_BYTE;
 
@@ -104,7 +104,7 @@ int main(int argc, char *argv[]) {
         printf("讀取檔案內容失敗！\n");
         free(file_data);
         fclose(fp);
-        return -1;
+        return 1;
     }
     fclose(fp);
 
@@ -120,7 +120,7 @@ int main(int argc, char *argv[]) {
     if (FT_Open(0, &ftHandle) != FT_OK) {
         printf("FT_Open 失敗！\n");
         free(file_data);
-        return -1;
+        return 1;
     }
     FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_2, CLK_IDLE_LOW, CLK_LEADING, 0x01);
 
@@ -257,8 +257,10 @@ int main(int argc, char *argv[]) {
     }
     printf("====================================\n");
 
+    int ret = (write_checksum == read_checksum && total_match) ? 0 : 1;
+
     free(file_data);
     FT4222_UnInitialize(ftHandle);
     FT_Close(ftHandle);
-    return 0;
+    return ret;
 }
