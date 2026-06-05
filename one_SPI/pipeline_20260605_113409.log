@@ -1,0 +1,10 @@
+===== CDMC Auto Pipeline =====
+Fri Jun  5 11:34:09 AM CST 2026
+
+[1/4] 清理舊檔...
+
+[2/4] UART 接收 test.bin...
+資料大小: 4621932 bytes        Output: test.bin              
+[OK] UART 暫存已清空
+[OK] 已開啟 /dev/ttyUSB0
+  Round   1/1 | 進度:   0.0% | 已收:       2/4621936 bytes | 速度: 0.2 KB/s   
