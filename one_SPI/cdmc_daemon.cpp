@@ -43,6 +43,10 @@ static const uint8_t EXPECT_VALUE  = 0x01;  // RunClustering3 的 txBytes[1] 固
 // Reset 是否真的重開機。RunClustering3 是連續送四步，建議維持 0(軟重置)。
 #define RESET_DOES_REBOOT 0
 
+static void delay_before_ack() {
+    usleep(300 * 1000);   // 300ms：撐住 PC 字串版「關TX埠→開RX埠」的空窗
+}
+
 // ─── 開 UART ────────────────────────────────────
 static int open_serial() {
     int fd = open(PORT, O_RDWR | O_NOCTTY);
@@ -187,6 +191,7 @@ int main() {
             fprintf(stderr, "[ACT ] Reset\n");
             tcflush(fd, TCIOFLUSH);           // 清空殘留資料
 #if RESET_DOES_REBOOT
+            delay_before_ack();
             send_ack(fd, frame);              // 先回 ACK 再重開機
             close(fd);
             sleep(1);
@@ -194,6 +199,7 @@ int main() {
             reboot(RB_AUTOBOOT);
             return 0;                         // 不會到這
 #else
+            delay_before_ack(); 
             send_ack(fd, frame);              // 軟重置：daemon 保持運作
 #endif
             break;
@@ -209,18 +215,21 @@ int main() {
                 fprintf(stderr, "[FATAL] Cannot reopen %s\n", PORT);
                 return 1;
             }
+            delay_before_ack();
             send_ack(fd, frame);
             fprintf(stderr, "[OK  ] Listening again...\n");
             break;
 
         case CMD_SPI_WRITE:                   // RunClustering3: write FLASH
             run_cmd("SPI_WRITE", "./SPIwrite test.bin");
+            delay_before_ack();
             send_ack(fd, frame);              // 燒錄完成後回 ACK
             break;
 
         case CMD_FLASH2BMP:                   // RunClustering3: CDMC BMP
             run_cmd("FLASH2BMP",
-                "./cdmc_bin_to_bmp --flash ./bmp_out --save-bin flash_readback.bin");
+                "./cdmc_bin_to_bmp --flash ./bmp");
+            delay_before_ack();
             send_ack(fd, frame);              // 轉檔完成後回 ACK
             break;
 

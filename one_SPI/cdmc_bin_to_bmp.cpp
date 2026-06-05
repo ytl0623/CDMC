@@ -26,14 +26,12 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-// ===================== 常數 =====================
 static constexpr int INDEX_BITS_PER_VALUE = 14;
 static constexpr int RULE_ROWS            = 16384;
 static constexpr int RULE_COLS            = 21;
-static constexpr int DEFAULT_INDEX_ROWS   = 660;   // 360
-static constexpr int DEFAULT_INDEX_COLS   = 1036;  // 1092
+static constexpr int DEFAULT_INDEX_ROWS   = 360;   // 360
+static constexpr int DEFAULT_INDEX_COLS   = 1092;  // 1092
 
-// ===================== 寫死的渲染參數 (原本由 CLI 傳入) =====================
 static constexpr int HARDCODED_HSIZE     = 1;
 static constexpr int HARDCODED_VSIZE     = 1;
 static constexpr int HARDCODED_LEVELS[7] = { 20, 32, 64, 96, 128, 192, 224 };

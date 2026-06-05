@@ -8,8 +8,8 @@ BIN_FILE="$WORK_DIR/test.bin"
 FLASH_BIN="$WORK_DIR/flash_readback.bin"
 BMP_OUT="$WORK_DIR/bmp"
 LOG="$WORK_DIR/pipeline_$(date +%Y%m%d_%H%M%S).log"
-# BIN_SIZE_EXPECT=3096072
-BIN_SIZE_EXPECT=4621932
+BIN_SIZE_EXPECT=3096072
+# BIN_SIZE_EXPECT=4621932
 
 # 必須 sudo (FT4222 需要)
 if [ "$EUID" -ne 0 ]; then
