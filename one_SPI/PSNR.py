@@ -17,8 +17,8 @@ def calculate_psnr(img1, img2):
     return psnr
 
 def main():
-    dir_bmpout = r"../TEST3_1036_660"
-    dir_cdmc = r"./bmp"
+    dir_bmpout = r"./ori"
+    dir_cdmc = r"./bmp_out"
 
     values = [20, 32, 64, 96, 128, 192, 224]
     colors = ['R', 'G', 'B']   # ← RGB 一起測
