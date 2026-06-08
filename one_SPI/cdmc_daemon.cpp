@@ -40,7 +40,7 @@ static const uint8_t CMD_FLASH2BMP = 0x03;  // CDMC BMP
 
 static const uint8_t EXPECT_VALUE  = 0x01;  // RunClustering3 的 txBytes[1] 固定 0x01
 
-// Reset 是否真的重開機。RunClustering3 是連續送四步，建議維持 0(軟重置)。
+// Reset 是否真的重開機。
 #define RESET_DOES_REBOOT 0
 
 static void delay_before_ack() {
@@ -181,30 +181,31 @@ int main() {
             continue;
         }
 
-        uint8_t cmd = frame[0];   // = RunClustering3 txBytes[0]
-        uint8_t val = frame[1];   // = RunClustering3 txBytes[1]
+        uint8_t cmd = frame[0];   // = txBytes[0]
+        uint8_t val = frame[1];   // = txBytes[1]
 
         fprintf(stderr, "[CMD ] cmd=%02X val=%02X\n", cmd, val);
 
         switch (cmd) {
-        case CMD_RESET:                       // RunClustering3: reset
+        case CMD_RESET:                       // reset
             fprintf(stderr, "[ACT ] Reset\n");
             tcflush(fd, TCIOFLUSH);           // 清空殘留資料
-#if RESET_DOES_REBOOT
-            delay_before_ack();
-            send_ack(fd, frame);              // 先回 ACK 再重開機
-            close(fd);
-            sleep(1);
-            sync();
-            reboot(RB_AUTOBOOT);
-            return 0;                         // 不會到這
-#else
-            delay_before_ack(); 
-            send_ack(fd, frame);              // 軟重置：daemon 保持運作
-#endif
-            break;
 
-        case CMD_UART_RECV:                   // RunClustering3: ready send bin
+            #if RESET_DOES_REBOOT
+                delay_before_ack();
+                send_ack(fd, frame);              // 先回 ACK 再重開機
+                close(fd);
+                sleep(1);
+                sync();
+                reboot(RB_AUTOBOOT);
+                return 0;                         // 不會到這
+            #else
+                delay_before_ack(); 
+                send_ack(fd, frame);              // 軟重置：daemon 保持運作
+            #endif
+                break;
+
+        case CMD_UART_RECV:                   // ready send bin
             // 必須先 close fd，讓 ./uart 能 open 同一個 device
             fprintf(stderr, "[ACT ] Closing UART, running ./uart ...\n");
             close(fd);
@@ -220,13 +221,13 @@ int main() {
             fprintf(stderr, "[OK  ] Listening again...\n");
             break;
 
-        case CMD_SPI_WRITE:                   // RunClustering3: write FLASH
+        case CMD_SPI_WRITE:                   // write FLASH
             run_cmd("SPI_WRITE", "./SPIwrite test.bin");
             delay_before_ack();
             send_ack(fd, frame);              // 燒錄完成後回 ACK
             break;
 
-        case CMD_FLASH2BMP:                   // RunClustering3: CDMC BMP
+        case CMD_FLASH2BMP:                   // CDMC BMP
             run_cmd("FLASH2BMP",
                 "./cdmc_bin_to_bmp --flash ./bmp");
             delay_before_ack();
@@ -234,7 +235,7 @@ int main() {
             break;
 
         default:
-            // 不在 RunClustering3 命令表內：不回 ACK，讓 PC 端能察覺異常
+            // 不在命令表內：不回 ACK，讓 PC 端能察覺異常
             fprintf(stderr, "[WARN] unknown cmd 0x%02X (no ack)\n", cmd);
             break;
         }
