@@ -572,6 +572,9 @@ int main(int argc, char* argv[])
         uint32_t flashOffset = 0;
         fs::path saveBinPath;
 
+        int  singleGray = 0;                       // >0 表示只渲染這個灰階
+        bool renderR = true, renderG = true, renderB = true;  // --color 控制
+
         // --- 位置參數 ---
         std::vector<std::string> positional;
 
@@ -604,6 +607,23 @@ int main(int argc, char* argv[])
             else if (a == "--save-bin") {
                 if (++i >= argc) { std::cerr << "[ERROR] --save-bin needs a path.\n"; return 1; }
                 saveBinPath = argv[i];
+            }
+            else if (a == "--gray") {
+                if (++i >= argc) { std::cerr << "[ERROR] --gray needs a number.\n"; return 1; }
+                singleGray = std::atoi(argv[i]);
+                if (singleGray < 1 || singleGray > 255) {
+                    std::cerr << "[ERROR] --gray must be 1..255.\n"; return 1;
+                }
+            }
+            else if (a == "--color") {
+                if (++i >= argc) { std::cerr << "[ERROR] --color needs R/G/B/all.\n"; return 1; }
+                std::string c = argv[i];
+                renderR = renderG = renderB = false;
+                if      (c == "R" || c == "r") renderR = true;
+                else if (c == "G" || c == "g") renderG = true;
+                else if (c == "B" || c == "b") renderB = true;
+                else if (c == "all" || c == "ALL" || c == "All") { renderR = renderG = renderB = true; }
+                else { std::cerr << "[ERROR] --color must be R/G/B/all.\n"; return 1; }
             }
             else { positional.push_back(a); }
         }
@@ -759,12 +779,21 @@ int main(int argc, char* argv[])
         }
 
         // --- 4. 渲染 BMP ---
-        const int grayLevels[] = { 20, 32, 64, 96, 128, 192, 224 };
+        // grayLevels 改為「依輸入決定」:--gray 指定就只渲染那一張，否則渲染預設 7 階
+        std::vector<int> grayLevels;
+        if (singleGray > 0) grayLevels = { singleGray };
+        else                grayLevels = { 20, 32, 64, 96, 128, 192, 224 };
+        //  注意:levels[7] 是「內插斷點」，維持不動;grayLevels 只是「要輸出哪些灰階圖」
 
         std::cout << "----------------- Render -----------------\n"
                   << "[Levels] ";
         for (int i = 0; i < 7; i++) std::cout << levels[i] << (i < 6 ? "," : "\n");
         std::cout << "[Block ] " << hSize << " x " << vSize << "\n";
+        std::cout << "[Color ] "
+                  << (renderR ? "R " : "") << (renderG ? "G " : "") << (renderB ? "B " : "")
+                  << "\n[Grays ] ";
+        for (size_t i = 0; i < grayLevels.size(); ++i)
+            std::cout << grayLevels[i] << (i + 1 < grayLevels.size() ? "," : "\n");
 
         auto t0 = std::chrono::steady_clock::now();
 
@@ -782,14 +811,18 @@ int main(int argc, char* argv[])
                 bufR, bufG, bufB, w, h);
 
             char name[64];
-            std::snprintf(name, sizeof(name), "CDMC_render_R_g%03d.bmp", gl);
-            WriteBMP24((outFolder / name).string(), w, h, bufR);
-
-            std::snprintf(name, sizeof(name), "CDMC_render_G_g%03d.bmp", gl);
-            WriteBMP24((outFolder / name).string(), w, h, bufG);
-
-            std::snprintf(name, sizeof(name), "CDMC_render_B_g%03d.bmp", gl);
-            WriteBMP24((outFolder / name).string(), w, h, bufB);
+            if (renderR) {
+                std::snprintf(name, sizeof(name), "CDMC_render_R_g%03d.bmp", gl);
+                WriteBMP24((outFolder / name).string(), w, h, bufR);
+            }
+            if (renderG) {
+                std::snprintf(name, sizeof(name), "CDMC_render_G_g%03d.bmp", gl);
+                WriteBMP24((outFolder / name).string(), w, h, bufG);
+            }
+            if (renderB) {
+                std::snprintf(name, sizeof(name), "CDMC_render_B_g%03d.bmp", gl);
+                WriteBMP24((outFolder / name).string(), w, h, bufB);
+            }
 
             std::cout << "done (" << w << " x " << h << ")\n";
         }
