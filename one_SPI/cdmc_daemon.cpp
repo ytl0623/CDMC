@@ -14,12 +14,19 @@
 //     txBytes[0]=0x02, txBytes[1]=0x01   write FLASH       -> ./SPIwrite
 //     txBytes[0]=0x03, txBytes[1]=0x01   CDMC BMP          -> ./cdmc_bin_to_bmp
 //
-//   ★ 新增:顯示單張圖 (txBytes[1] = 灰階值 1~255) ★
-//     txBytes[0]=0x04, txBytes[1]=gray   顯示 紅色 灰階 gray 的圖
-//     txBytes[0]=0x05, txBytes[1]=gray   顯示 綠色 灰階 gray 的圖
-//     txBytes[0]=0x06, txBytes[1]=gray   顯示 藍色 灰階 gray 的圖
+//   ★ 顯示單張圖 (txBytes[1] = 灰階值 1~255) ★
+//     txBytes[0]=0x04, txBytes[1]=gray   顯示 紅色 灰階 gray 的圖 (直接上螢幕)
+//     txBytes[0]=0x05, txBytes[1]=gray   顯示 綠色 灰階 gray 的圖 (直接上螢幕)
+//     txBytes[0]=0x06, txBytes[1]=gray   顯示 藍色 灰階 gray 的圖 (直接上螢幕)
 //   注意:gray 是「十進位」灰階值,例如灰階 20 -> txBytes[1] = 20 (0x14)
 //        ACK 回傳的第 2 byte 即為同一個 gray，PC 端比對不變。
+//
+// ★★ 顯示方式：cdmc_bin_to_bmp --fb 直接寫 /dev/fb0，不再經過 BMP 檔 + fbi ★★
+//   前提：螢幕不能被桌面 (GNOME/gdm) 佔住。請先：
+//     sudo systemctl disable gdm3
+//     sudo systemctl set-default multi-user.target
+//     sudo reboot
+//   開機停在文字 console 後，fb0 才完全交給本程式顯示。
 
 #include <cstdio>
 #include <cstdint>
@@ -39,14 +46,15 @@ static const char*   PORT      = "/dev/ttyUSB0";
 static const speed_t BAUD      = B3000000;            // 與 uart2.cpp 一致
 static const char*   WORK_DIR  = "/home/auo/Desktop/CDMC/one_SPI";
 
-// 顯示單張圖時的輸出資料夾 (BMP 會渲染到這裡)
+// 顯示單張圖時的輸出資料夾 (--fb 模式下不寫檔，但 cdmc_bin_to_bmp 仍需要一個位置參數)
 static const char*   SHOW_DIR  = "./show";
 
-// 是否在渲染完後自動把 BMP 顯示到螢幕。
-//   1 = 渲染 + 顯示
-//   0 = 只渲染、存檔，不顯示 (目前設定)
-#define ENABLE_DISPLAY 0
 static const char*   FB_DEV    = "/dev/fb0";          // framebuffer 裝置
+
+// 顯示前是否把 console 切到圖形模式 (KD_GRAPHICS)，避免游標/kernel 訊息蓋住畫面。
+//   1 = 加 --vt (建議，顯示治具用)
+//   0 = 不加 (若你另有顯示管理，可關掉)
+#define USE_VT_GRAPHICS 1
 
 // ─── 命令 = RunClustering3 的 txBytes[0] ───────────
 static const uint8_t CMD_RESET     = 0x00;  // reset
@@ -54,7 +62,7 @@ static const uint8_t CMD_UART_RECV = 0x01;  // ready send bin
 static const uint8_t CMD_SPI_WRITE = 0x02;  // write FLASH
 static const uint8_t CMD_FLASH2BMP = 0x03;  // CDMC BMP (全部灰階/顏色)
 
-// ★ 新增:顯示單張 (val = 灰階) ★
+// ★ 顯示單張 (val = 灰階) ★
 static const uint8_t CMD_SHOW_R    = 0x04;  // 顯示紅色, val = 灰階
 static const uint8_t CMD_SHOW_G    = 0x05;  // 顯示綠色, val = 灰階
 static const uint8_t CMD_SHOW_B    = 0x06;  // 顯示藍色, val = 灰階
@@ -167,39 +175,33 @@ static int run_cmd(const char* desc, const char* cmd) {
     return -1;
 }
 
-// ─── 顯示單張圖:渲染指定 color/gray 的 BMP，再(可選)顯示 ──
+// ─── 顯示單張圖：cdmc_bin_to_bmp --fb 直接渲染到 framebuffer 顯示 ──
 //   color = 'R' / 'G' / 'B'
 //   gray  = 灰階值 (1~255)
-//   回傳 render 的 exit code (0 = 成功)。顯示失敗不視為致命。
+//   回傳 exit code (0 = 成功)。
 static int run_show(char color, uint8_t gray) {
-    // 1) 從 Flash 讀資料，只渲染 color + gray 這一張
-    //    (daemon 本身已是 root，system() 會繼承 root，--flash 可正常讀 FT4222)
-    char cmd[256];
+    // 從 Flash 讀資料，只渲染 color + gray 這一張，並直接寫 /dev/fb0 顯示。
+    //   --fb     : 直接上螢幕 (不存 BMP、不開 fbi)
+    //   --fbdev  : framebuffer 裝置
+    //   --vt     : (USE_VT_GRAPHICS=1 時) 把 console 切圖形模式，畫面不被蓋
+    //   SHOW_DIR : --fb 模式下不會寫檔，只是補足位置參數
+    //   (daemon 本身已是 root，system() 會繼承 root，--flash 可正常讀 FT4222)
+    char cmd[320];
+#if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
-                  "./cdmc_bin_to_bmp --flash %s --color %c --gray %d",
-                  SHOW_DIR, color, (int)gray);
-    int rc = run_cmd("RENDER", cmd);
-    if (rc != 0) {
-        fprintf(stderr, "[ERR ] render failed (code=%d)\n", rc);
-        return rc;
-    }
-
-    // 2) 顯示產生的 BMP。檔名規則對齊 cdmc_bin_to_bmp：CDMC_render_<C>_g%03d.bmp
-#if ENABLE_DISPLAY
-    char img[256];
-    std::snprintf(img, sizeof(img), "%s/CDMC_render_%c_g%03d.bmp",
-                  SHOW_DIR, color, (int)gray);
-
-    // 先關掉上一張，再以背景方式顯示這一張，避免 daemon 被 viewer 卡住
-    //  (此處用 fbi 顯示到 framebuffer；若你的環境用別的顯示方式，改這兩行即可)
-    system("pkill -x fbi 2>/dev/null");
-    char dcmd[512];
-    std::snprintf(dcmd, sizeof(dcmd),
-                  "fbi -d %s -T 1 -noverbose -a %s >/dev/null 2>&1 &",
-                  FB_DEV, img);
-    run_cmd("DISPLAY", dcmd);
+                  "./cdmc_bin_to_bmp --flash %s --color %c --gray %d --fb --fbdev %s --vt",
+                  SHOW_DIR, color, (int)gray, FB_DEV);
+#else
+    std::snprintf(cmd, sizeof(cmd),
+                  "./cdmc_bin_to_bmp --flash %s --color %c --gray %d --fb --fbdev %s",
+                  SHOW_DIR, color, (int)gray, FB_DEV);
 #endif
 
+    int rc = run_cmd("RENDER+SHOW", cmd);
+    if (rc != 0) {
+        fprintf(stderr, "[ERR ] render/show failed (code=%d)\n", rc);
+        return rc;
+    }
     return 0;
 }
 
@@ -214,14 +216,15 @@ int main() {
     fprintf(stderr, "Port      : %s @ 3 Mbps\n", PORT);
     fprintf(stderr, "Work dir  : %s\n", WORK_DIR);
     fprintf(stderr, "Show dir  : %s\n", SHOW_DIR);
+    fprintf(stderr, "FB device : %s  (顯示走 cdmc_bin_to_bmp --fb)\n", FB_DEV);
     fprintf(stderr, "Protocol  : [CMD VALUE]，動作完成後回傳同一組 2 bytes 當 ACK\n");
     fprintf(stderr, "  00 01 = Reset (軟重置)\n");
     fprintf(stderr, "  01 01 = UART 接收\n");
     fprintf(stderr, "  02 01 = SPI 燒錄\n");
     fprintf(stderr, "  03 01 = Flash -> BMP (全部)\n");
-    fprintf(stderr, "  04 gg = 顯示 R 灰階 gg (gg=1~255)\n");
-    fprintf(stderr, "  05 gg = 顯示 G 灰階 gg (gg=1~255)\n");
-    fprintf(stderr, "  06 gg = 顯示 B 灰階 gg (gg=1~255)\n\n");
+    fprintf(stderr, "  04 gg = 顯示 R 灰階 gg (gg=1~255) [上螢幕]\n");
+    fprintf(stderr, "  05 gg = 顯示 G 灰階 gg (gg=1~255) [上螢幕]\n");
+    fprintf(stderr, "  06 gg = 顯示 B 灰階 gg (gg=1~255) [上螢幕]\n\n");
 
     if (chdir(WORK_DIR) != 0) {
         fprintf(stderr, "[ERR] cd %s: %s\n", WORK_DIR, strerror(errno));
@@ -295,7 +298,7 @@ int main() {
             send_ack(fd, frame);              // 轉檔完成後回 ACK
             break;
 
-        // ★ 新增:顯示單張 (val = 灰階 1~255) ★
+        // ★ 顯示單張 (val = 灰階 1~255)，直接上螢幕 ★
         case CMD_SHOW_R:                      // 顯示紅色
         case CMD_SHOW_G:                      // 顯示綠色
         case CMD_SHOW_B:                      // 顯示藍色
@@ -308,8 +311,9 @@ int main() {
                 fprintf(stderr, "[WARN] gray=0 out of range (1~255)，仍嘗試渲染\n");
             }
 
-            fprintf(stderr, "[ACT ] Show %c gray=%d\n", color, (int)val);
-            run_show(color, val);             // 渲染 + (可選)顯示
+            fprintf(stderr, "[ACT ] Show %c gray=%d (直接顯示到 %s)\n",
+                    color, (int)val, FB_DEV);
+            run_show(color, val);             // 渲染 + 直接顯示到螢幕
 
             delay_before_ack();
             send_ack(fd, frame);              // 動作完成後回傳同一組 2 bytes
