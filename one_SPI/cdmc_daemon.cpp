@@ -6,7 +6,6 @@
 //   PC 送出 2-byte frame = [ txBytes[0]=命令 , txBytes[1]=值 ]
 //   NX 每收到一個有效命令、且把對應動作做完後，
 //   必須把「收到的同一組 2 bytes 原樣回傳」當作 ACK。
-//   PC 端 UART_cmd_RX 會比對 rxBytes[0]==txBytes[0] && rxBytes[1]==txBytes[1]
 //
 //   對應 RunClustering3：
 //     txBytes[0]=0x00, txBytes[1]=0x01   reset            -> 軟重置
@@ -14,19 +13,24 @@
 //     txBytes[0]=0x02, txBytes[1]=0x01   write FLASH       -> ./SPIwrite
 //     txBytes[0]=0x03, txBytes[1]=0x01   CDMC BMP          -> ./cdmc_bin_to_bmp
 //
-//   ★ 顯示單張圖 (txBytes[1] = 灰階值 1~255) ★
-//     txBytes[0]=0x04, txBytes[1]=gray   顯示 紅色 灰階 gray 的圖 (直接上螢幕)
-//     txBytes[0]=0x05, txBytes[1]=gray   顯示 綠色 灰階 gray 的圖 (直接上螢幕)
-//     txBytes[0]=0x06, txBytes[1]=gray   顯示 藍色 灰階 gray 的圖 (直接上螢幕)
-//   注意:gray 是「十進位」灰階值,例如灰階 20 -> txBytes[1] = 20 (0x14)
-//        ACK 回傳的第 2 byte 即為同一個 gray，PC 端比對不變。
+//   ★★ 顯示流程改為「先累積 R/G/B 灰階，最後一次合併顯示」★★
+//     txBytes[0]=0x04, txBytes[1]=gray   記錄 R_val = gray  (不顯示，只回 ACK)
+//     txBytes[0]=0x05, txBytes[1]=gray   記錄 G_val = gray  (不顯示，只回 ACK)
+//     txBytes[0]=0x06, txBytes[1]=gray   記錄 B_val = gray，
+//                                        並用 (R_val, G_val, B_val) 三個各自的灰階
+//                                        合併成一張白畫面，直接顯示到螢幕，再回 ACK
 //
-// ★★ 顯示方式：cdmc_bin_to_bmp --fb 直接寫 /dev/fb0，不再經過 BMP 檔 + fbi ★★
-//   前提：螢幕不能被桌面 (GNOME/gdm) 佔住。請先：
-//     sudo systemctl disable gdm3
-//     sudo systemctl set-default multi-user.target
-//     sudo reboot
-//   開機停在文字 console 後，fb0 才完全交給本程式顯示。
+//   範例：PC 依序送  04 64 / 05 64 / 06 64  (64 = 100 十進位)
+//         => 顯示 R=100, G=100, B=100 合併的畫面。
+//         三個灰階可以不同，例如 04 50 / 05 80 / 06 64
+//         => 顯示 R=80(0x50), G=128(0x80), B=100(0x64) 合併的畫面。
+//
+//   ※ 為什麼不用 --color W --gray N？
+//     因為那會讓 R/G/B 三色「同一個灰階」。這裡三色灰階可不同，
+//     所以呼叫 cdmc_bin_to_bmp 時用 --gray-r / --gray-g / --gray-b 分別指定。
+//
+// ★★ 顯示方式：cdmc_bin_to_bmp --fb 直接寫 /dev/fb0 ★★
+//   (route 1：開機進桌面 -> 背景 stop gdm 讓 fb0 留著且不被桌面蓋 -> 再跑本 daemon)
 
 #include <cstdio>
 #include <cstdint>
@@ -46,14 +50,12 @@ static const char*   PORT      = "/dev/ttyUSB0";
 static const speed_t BAUD      = B3000000;            // 與 uart2.cpp 一致
 static const char*   WORK_DIR  = "/home/auo/Desktop/CDMC/one_SPI";
 
-// 顯示單張圖時的輸出資料夾 (--fb 模式下不寫檔，但 cdmc_bin_to_bmp 仍需要一個位置參數)
+// 顯示時的輸出資料夾 (--fb 模式下不寫檔，但 cdmc_bin_to_bmp 仍需要一個位置參數)
 static const char*   SHOW_DIR  = "./show";
 
 static const char*   FB_DEV    = "/dev/fb0";          // framebuffer 裝置
 
 // 顯示前是否把 console 切到圖形模式 (KD_GRAPHICS)，避免游標/kernel 訊息蓋住畫面。
-//   1 = 加 --vt (建議，顯示治具用)
-//   0 = 不加 (若你另有顯示管理，可關掉)
 #define USE_VT_GRAPHICS 1
 
 // ─── 命令 = RunClustering3 的 txBytes[0] ───────────
@@ -62,10 +64,10 @@ static const uint8_t CMD_UART_RECV = 0x01;  // ready send bin
 static const uint8_t CMD_SPI_WRITE = 0x02;  // write FLASH
 static const uint8_t CMD_FLASH2BMP = 0x03;  // CDMC BMP (全部灰階/顏色)
 
-// ★ 顯示單張 (val = 灰階) ★
-static const uint8_t CMD_SHOW_R    = 0x04;  // 顯示紅色, val = 灰階
-static const uint8_t CMD_SHOW_G    = 0x05;  // 顯示綠色, val = 灰階
-static const uint8_t CMD_SHOW_B    = 0x06;  // 顯示藍色, val = 灰階
+// ★ 顯示流程 (val = 灰階) ★
+static const uint8_t CMD_SET_R     = 0x04;  // 記錄 R_val (不顯示)
+static const uint8_t CMD_SET_G     = 0x05;  // 記錄 G_val (不顯示)
+static const uint8_t CMD_SHOW_RGB  = 0x06;  // 記錄 B_val + 合併顯示 (R_val,G_val,B_val)
 
 static const uint8_t EXPECT_VALUE  = 0x01;  // 00~03 的 txBytes[1] 固定 0x01
 
@@ -73,7 +75,7 @@ static const uint8_t EXPECT_VALUE  = 0x01;  // 00~03 的 txBytes[1] 固定 0x01
 #define RESET_DOES_REBOOT 0
 
 static void delay_before_ack() {
-    usleep(300 * 1000);   // 300ms：撐住 PC 字串版「關TX埠→開RX埠」的空窗
+    //usleep(300 * 1000);   // 300ms：撐住 PC 字串版「關TX埠→開RX埠」的空窗
 }
 
 // ─── 開 UART ────────────────────────────────────
@@ -175,29 +177,34 @@ static int run_cmd(const char* desc, const char* cmd) {
     return -1;
 }
 
-// ─── 顯示單張圖：cdmc_bin_to_bmp --fb 直接渲染到 framebuffer 顯示 ──
-//   color = 'R' / 'G' / 'B'
-//   gray  = 灰階值 (1~255)
+// ─── 合併顯示：R_val / G_val / B_val 三個各自灰階，合併成白畫面直接上螢幕 ──
+//   呼叫 cdmc_bin_to_bmp 的 --color W + --gray-r/--gray-g/--gray-b (三色各自灰階)。
+//   gray 0 代表該通道不亮(黑);1~255 為正常灰階。
 //   回傳 exit code (0 = 成功)。
-static int run_show(char color, uint8_t gray) {
-    // 從 Flash 讀資料，只渲染 color + gray 這一張，並直接寫 /dev/fb0 顯示。
-    //   --fb     : 直接上螢幕 (不存 BMP、不開 fbi)
-    //   --fbdev  : framebuffer 裝置
-    //   --vt     : (USE_VT_GRAPHICS=1 時) 把 console 切圖形模式，畫面不被蓋
-    //   SHOW_DIR : --fb 模式下不會寫檔，只是補足位置參數
-    //   (daemon 本身已是 root，system() 會繼承 root，--flash 可正常讀 FT4222)
-    char cmd[320];
+static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
+    static bool gdm_stopped = false;
+    if (!gdm_stopped) {
+        fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
+        // gdm3 停不掉就退而求其次停 display-manager；都失敗也不擋後面
+        run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true");
+        sleep(2);            // 等 Xorg 放掉 fb0 (你的機器停 gdm 後 fb0 會保留)
+        gdm_stopped = true;
+    }
+    
+    char cmd[384];
 #if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
-                  "./cdmc_bin_to_bmp --flash %s --color %c --gray %d --fb --fbdev %s --vt",
-                  SHOW_DIR, color, (int)gray, FB_DEV);
+        "./cdmc_bin_to_bmp --flash %s --color W "
+        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s --vt",
+        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #else
     std::snprintf(cmd, sizeof(cmd),
-                  "./cdmc_bin_to_bmp --flash %s --color %c --gray %d --fb --fbdev %s",
-                  SHOW_DIR, color, (int)gray, FB_DEV);
+        "./cdmc_bin_to_bmp --flash %s --color W "
+        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s",
+        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #endif
 
-    int rc = run_cmd("RENDER+SHOW", cmd);
+    int rc = run_cmd("RENDER+SHOW(RGB-merge)", cmd);
     if (rc != 0) {
         fprintf(stderr, "[ERR ] render/show failed (code=%d)\n", rc);
         return rc;
@@ -213,18 +220,6 @@ int main() {
     }
 
     fprintf(stderr, "===== CDMC Control Daemon =====\n");
-    fprintf(stderr, "Port      : %s @ 3 Mbps\n", PORT);
-    fprintf(stderr, "Work dir  : %s\n", WORK_DIR);
-    fprintf(stderr, "Show dir  : %s\n", SHOW_DIR);
-    fprintf(stderr, "FB device : %s  (顯示走 cdmc_bin_to_bmp --fb)\n", FB_DEV);
-    fprintf(stderr, "Protocol  : [CMD VALUE]，動作完成後回傳同一組 2 bytes 當 ACK\n");
-    fprintf(stderr, "  00 01 = Reset (軟重置)\n");
-    fprintf(stderr, "  01 01 = UART 接收\n");
-    fprintf(stderr, "  02 01 = SPI 燒錄\n");
-    fprintf(stderr, "  03 01 = Flash -> BMP (全部)\n");
-    fprintf(stderr, "  04 gg = 顯示 R 灰階 gg (gg=1~255) [上螢幕]\n");
-    fprintf(stderr, "  05 gg = 顯示 G 灰階 gg (gg=1~255) [上螢幕]\n");
-    fprintf(stderr, "  06 gg = 顯示 B 灰階 gg (gg=1~255) [上螢幕]\n\n");
 
     if (chdir(WORK_DIR) != 0) {
         fprintf(stderr, "[ERR] cd %s: %s\n", WORK_DIR, strerror(errno));
@@ -234,6 +229,11 @@ int main() {
     int fd = open_serial();
     if (fd < 0) return 1;
     fprintf(stderr, "[OK] Listening...\n");
+
+    // ★ 累積三通道灰階的狀態 (預設 0 = 該通道黑) ★
+    uint8_t R_val = 0;
+    uint8_t G_val = 0;
+    uint8_t B_val = 0;
 
     while (true) {
         uint8_t frame[2];
@@ -270,11 +270,9 @@ int main() {
                 break;
 
         case CMD_UART_RECV:                   // ready send bin
-            // 必須先 close fd，讓 ./uart 能 open 同一個 device
             fprintf(stderr, "[ACT ] Closing UART, running ./uart ...\n");
             close(fd);
             run_cmd("UART_RECV", "./uart");
-            // PC 端是在 Uart_bin_Main 之後才讀 ACK，所以重開後才回
             fd = open_serial();
             if (fd < 0) {
                 fprintf(stderr, "[FATAL] Cannot reopen %s\n", PORT);
@@ -298,25 +296,34 @@ int main() {
             send_ack(fd, frame);              // 轉檔完成後回 ACK
             break;
 
-        // ★ 顯示單張 (val = 灰階 1~255)，直接上螢幕 ★
-        case CMD_SHOW_R:                      // 顯示紅色
-        case CMD_SHOW_G:                      // 顯示綠色
-        case CMD_SHOW_B:                      // 顯示藍色
+        // ★ 0x04：只記錄 R_val，不顯示，但仍回 ACK ★
+        case CMD_SET_R:
+            R_val = val;
+            fprintf(stderr, "[ACT ] Set R_val=%d (不顯示)\n", (int)R_val);
+            delay_before_ack();
+            send_ack(fd, frame);
+            break;
+
+        // ★ 0x05：只記錄 G_val，不顯示，但仍回 ACK ★
+        case CMD_SET_G:
+            G_val = val;
+            fprintf(stderr, "[ACT ] Set G_val=%d (不顯示)\n", (int)G_val);
+            delay_before_ack();
+            send_ack(fd, frame);
+            break;
+
+        // ★ 0x06：記錄 B_val，並用 (R_val,G_val,B_val) 合併顯示 ★
+        case CMD_SHOW_RGB:
         {
-            char color = (cmd == CMD_SHOW_R) ? 'R'
-                       : (cmd == CMD_SHOW_G) ? 'G'
-                       :                       'B';
-
-            if (val < 1) {  // 灰階有效範圍 1~255；0 視為異常但仍回 ACK 讓 PC 知道收到
-                fprintf(stderr, "[WARN] gray=0 out of range (1~255)，仍嘗試渲染\n");
-            }
-
-            fprintf(stderr, "[ACT ] Show %c gray=%d (直接顯示到 %s)\n",
-                    color, (int)val, FB_DEV);
-            run_show(color, val);             // 渲染 + 直接顯示到螢幕
+            B_val = val;
+            fprintf(stderr, "[ACT ] Show MERGE  R=%d  G=%d  B=%d\n",
+                    (int)R_val, (int)G_val, (int)B_val);
+            run_show_rgb(R_val, G_val, B_val);   // 渲染 + 直接顯示
 
             delay_before_ack();
-            send_ack(fd, frame);              // 動作完成後回傳同一組 2 bytes
+            send_ack(fd, frame);                 // 動作完成後回傳同一組 2 bytes
+
+            R_val = 0; G_val = 0; B_val = 0;
             break;
         }
 

@@ -4,14 +4,17 @@
 //             sudo ./cdmc_bin_to_bmp --flash ./bmp
 //
 // ★ 直接顯示到螢幕 (framebuffer，最快) ★
-//   單張顯示（drop-in，最少改動）：
-//     sudo ./cdmc_bin_to_bmp --flash ./show --color R --gray 20 --fb
-//   先把 flash 快取成本機 bin，之後每次顯示都讀 RAM 檔（最快、不用每次讀 flash）：
-//     sudo ./cdmc_bin_to_bmp --flash ./show --fb --color R --gray 20 --save-bin /dev/shm/cdmc.bin
-//     ./cdmc_bin_to_bmp /dev/shm/cdmc.bin --fb --color G --gray 64
-//   常駐服務模式（flash 只讀一次，之後即時切換，最最快）：
-//     sudo ./cdmc_bin_to_bmp --flash ./show --serve
-//       然後對它的 stdin 餵：  "R 20"  "G 64"  "B 128"  ... "q" 結束
+//   單色：     sudo ./cdmc_bin_to_bmp --flash ./show --color R --gray 20 --fb
+//   ★ [TAG:WHITE] 白畫面 (R+G+B 同一 gray 合併)：
+//              sudo ./cdmc_bin_to_bmp --flash ./show --color W --gray 100 --fb
+//   ★ [TAG:WHITE-RGB] 白畫面 (R/G/B 三色各自 gray 合併)：
+//              sudo ./cdmc_bin_to_bmp --flash ./show --color W --gray-r 80 --gray-g 128 --gray-b 100 --fb
+//   快取 bin 後讀 RAM 檔 (最快、不用每次讀 flash)：
+//              sudo ./cdmc_bin_to_bmp --flash ./show --fb --color R --gray 20 --save-bin /dev/shm/cdmc.bin
+//              ./cdmc_bin_to_bmp /dev/shm/cdmc.bin --fb --color G --gray 64
+//   常駐服務 (flash 只讀一次)：
+//              sudo ./cdmc_bin_to_bmp --flash ./show --serve
+//                stdin 餵： "R 20" / "G 64" / "B 128" / "W 100" / "W 80 128 100" ... "q" 結束
 
 #include <algorithm>
 #include <array>
@@ -358,6 +361,11 @@ inline int CDMC_Clamp8(int v) {
     return v;
 }
 
+inline float CDMC_GetContrib(const ContribCache& cache, int id, int ch) {
+    if (id < 0 || id > cache.maxId) return 0.0f;
+    return cache.data[id][ch];
+}
+
 // ===================== Framebuffer 直顯 =====================
 struct Framebuffer {
     int fd = -1;
@@ -406,6 +414,25 @@ struct Framebuffer {
         return (R << var.red.offset) | (G << var.green.offset) | (B << var.blue.offset);
     }
 
+    // 把一個顏色填到 (sx0,sy0) 起算的 hSize x vSize 區塊
+    inline void PutBlock(int sx0, int sy0, int hSize, int vSize, uint32_t px) {
+        for (int vy = 0; vy < vSize; ++vy) {
+            const int sy = sy0 + vy;
+            if (sy < 0 || sy >= sh) continue;
+            uint8_t* row = mem + static_cast<size_t>(sy) * stride
+                               + static_cast<size_t>(sx0) * bpp;
+            for (int vx = 0; vx < hSize; ++vx) {
+                const int sx = sx0 + vx;
+                if (sx < 0 || sx >= sw) { row += bpp; continue; }
+                if      (bpp == 4) *reinterpret_cast<uint32_t*>(row) = px;
+                else if (bpp == 2) *reinterpret_cast<uint16_t*>(row) = (uint16_t)px;
+                else if (bpp == 3) { row[0]=(uint8_t)(px); row[1]=(uint8_t)(px>>8); row[2]=(uint8_t)(px>>16); }
+                else               *row = (uint8_t)px;
+                row += bpp;
+            }
+        }
+    }
+
     void Clear(uint32_t packed = 0) {
         if (!mem) return;
         if (bpp == 4) {
@@ -436,14 +463,8 @@ void CDMC_RenderOneColorToFB(Framebuffer& fb,
     const int imgW    = idxCols * hSize;
     const int imgH    = idxRows * vSize;
 
-    // 置中
     const int offX = (fb.sw > imgW) ? (fb.sw - imgW) / 2 : 0;
     const int offY = (fb.sh > imgH) ? (fb.sh - imgH) / 2 : 0;
-
-    auto getC = [&](int id, int ch) -> float {
-        if (id < 0 || id > cc.maxId) return 0.0f;
-        return cc.data[id][ch];
-    };
 
 #ifdef _OPENMP
 #pragma omp parallel for
@@ -452,30 +473,68 @@ void CDMC_RenderOneColorToFB(Framebuffer& fb,
         const int sy0 = offY + by * vSize;
         for (int bx = 0; bx < idxCols; ++bx) {
             const int c = idx.at(by, bx);
-            const uint8_t r = (uint8_t)CDMC_Clamp8((int)std::lround(getC(c, 0)));
-            const uint8_t g = (uint8_t)CDMC_Clamp8((int)std::lround(getC(c, 1)));
-            const uint8_t b = (uint8_t)CDMC_Clamp8((int)std::lround(getC(c, 2)));
-            const uint32_t px = fb.Pack(r, g, b);
-            const int sx0 = offX + bx * hSize;
-
-            for (int vy = 0; vy < vSize; ++vy) {
-                const int sy = sy0 + vy;
-                if (sy < 0 || sy >= fb.sh) continue;
-                uint8_t* row = fb.mem + static_cast<size_t>(sy) * fb.stride
-                                      + static_cast<size_t>(sx0) * fb.bpp;
-                for (int vx = 0; vx < hSize; ++vx) {
-                    const int sx = sx0 + vx;
-                    if (sx < 0 || sx >= fb.sw) { row += fb.bpp; continue; }
-                    if      (fb.bpp == 4) *reinterpret_cast<uint32_t*>(row) = px;
-                    else if (fb.bpp == 2) *reinterpret_cast<uint16_t*>(row) = (uint16_t)px;
-                    else if (fb.bpp == 3) { row[0]=(uint8_t)(px); row[1]=(uint8_t)(px>>8); row[2]=(uint8_t)(px>>16); }
-                    else                  *row = (uint8_t)px;
-                    row += fb.bpp;
-                }
-            }
+            const uint8_t r = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(cc, c, 0)));
+            const uint8_t g = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(cc, c, 1)));
+            const uint8_t b = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(cc, c, 2)));
+            fb.PutBlock(offX + bx * hSize, sy0, hSize, vSize, fb.Pack(r, g, b));
         }
     }
 }
+
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>> [TAG:WHITE] >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+// White 合併：把 R / G / B 三個 index 的色補貢獻逐像素相加 (再 clamp 0~255)。
+//   物理意義 = R、G、B 三個次像素同時點亮 → 整體呈現白色。
+//   [TAG:WHITE-RGB] 三色可各自指定不同的 gray (gR / gG / gB)。
+//   (若要的是平均而非相加，把下面三行各乘 1.0f/3.0f 即可)
+inline void CDMC_WhitePixel(const ContribCache& rC,
+                            const ContribCache& gC,
+                            const ContribCache& bC,
+                            int rId, int gId, int bId,
+                            uint8_t& oR, uint8_t& oG, uint8_t& oB)
+{
+    const float fr = CDMC_GetContrib(rC, rId, 0) + CDMC_GetContrib(gC, gId, 0) + CDMC_GetContrib(bC, bId, 0);
+    const float fg = CDMC_GetContrib(rC, rId, 1) + CDMC_GetContrib(gC, gId, 1) + CDMC_GetContrib(bC, bId, 1);
+    const float fb = CDMC_GetContrib(rC, rId, 2) + CDMC_GetContrib(gC, gId, 2) + CDMC_GetContrib(bC, bId, 2);
+    oR = (uint8_t)CDMC_Clamp8((int)std::lround(fr));
+    oG = (uint8_t)CDMC_Clamp8((int)std::lround(fg));
+    oB = (uint8_t)CDMC_Clamp8((int)std::lround(fb));
+}
+
+// [TAG:WHITE][TAG:WHITE-RGB] 直接把白畫面寫進 framebuffer
+//   gR / gG / gB = R / G / B 三色各自的灰階 (要同灰階就三個傳一樣)
+void CDMC_RenderWhiteToFB(Framebuffer& fb,
+                          int gR, int gG, int gB, const int* levelArr,
+                          int hSize, int vSize,
+                          const IntTable& R_Index, const IntTable& G_Index, const IntTable& B_Index,
+                          const IntTable& R_Rule,  const IntTable& G_Rule,  const IntTable& B_Rule)
+{
+    ContribCache rC = CDMC_BuildClusterContribCache(R_Rule, R_Index, gR, levelArr);
+    ContribCache gC = CDMC_BuildClusterContribCache(G_Rule, G_Index, gG, levelArr);
+    ContribCache bC = CDMC_BuildClusterContribCache(B_Rule, B_Index, gB, levelArr);
+
+    const int idxRows = R_Index.rows;
+    const int idxCols = R_Index.cols;
+    const int imgW    = idxCols * hSize;
+    const int imgH    = idxRows * vSize;
+
+    const int offX = (fb.sw > imgW) ? (fb.sw - imgW) / 2 : 0;
+    const int offY = (fb.sh > imgH) ? (fb.sh - imgH) / 2 : 0;
+
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+    for (int by = 0; by < idxRows; ++by) {
+        const int sy0 = offY + by * vSize;
+        for (int bx = 0; bx < idxCols; ++bx) {
+            uint8_t r, g, b;
+            CDMC_WhitePixel(rC, gC, bC,
+                            R_Index.at(by, bx), G_Index.at(by, bx), B_Index.at(by, bx),
+                            r, g, b);
+            fb.PutBlock(offX + bx * hSize, sy0, hSize, vSize, fb.Pack(r, g, b));
+        }
+    }
+}
+// <<<<<<<<<<<<<<<<<<<<<<<<<<<<<< [TAG:WHITE] <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
 
 // ===================== BMP 24bpp writer =====================
 #pragma pack(push, 1)
@@ -554,11 +613,6 @@ void CDMC_RenderOneGraySplitted(
     outG.assign(static_cast<size_t>(width) * height * 3, 0);
     outB.assign(static_cast<size_t>(width) * height * 3, 0);
 
-    auto getContrib = [](const ContribCache& cache, int id, int ch) -> float {
-        if (id < 0 || id > cache.maxId) return 0.0f;
-        return cache.data[id][ch];
-    };
-
 #ifdef _OPENMP
 #pragma omp parallel for
 #endif
@@ -573,17 +627,17 @@ void CDMC_RenderOneGraySplitted(
             const int gC = G_Index.at(by, bx);
             const int bC = B_Index.at(by, bx);
 
-            const uint8_t rrOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(rContrib, rC, 0)));
-            const uint8_t rgOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(rContrib, rC, 1)));
-            const uint8_t rbOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(rContrib, rC, 2)));
+            const uint8_t rrOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(rContrib, rC, 0)));
+            const uint8_t rgOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(rContrib, rC, 1)));
+            const uint8_t rbOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(rContrib, rC, 2)));
 
-            const uint8_t grOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(gContrib, gC, 0)));
-            const uint8_t ggOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(gContrib, gC, 1)));
-            const uint8_t gbOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(gContrib, gC, 2)));
+            const uint8_t grOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(gContrib, gC, 0)));
+            const uint8_t ggOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(gContrib, gC, 1)));
+            const uint8_t gbOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(gContrib, gC, 2)));
 
-            const uint8_t brOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(bContrib, bC, 0)));
-            const uint8_t bgOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(bContrib, bC, 1)));
-            const uint8_t bbOut = (uint8_t)CDMC_Clamp8((int)std::lround(getContrib(bContrib, bC, 2)));
+            const uint8_t brOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(bContrib, bC, 0)));
+            const uint8_t bgOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(bContrib, bC, 1)));
+            const uint8_t bbOut = (uint8_t)CDMC_Clamp8((int)std::lround(CDMC_GetContrib(bContrib, bC, 2)));
 
             const int x0 = bx * hSize;
             const int x1 = std::min(x0 + hSize, width);
@@ -600,6 +654,56 @@ void CDMC_RenderOneGraySplitted(
         }
     }
 }
+
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>> [TAG:WHITE] >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+// [TAG:WHITE][TAG:WHITE-RGB] 白畫面渲染成單張 BGR buffer (給 --color W 寫 BMP 用)
+//   gR / gG / gB = R / G / B 三色各自的灰階
+void CDMC_RenderWhiteSplitted(
+    int gR, int gG, int gB, const int* levelArr,
+    int hSize, int vSize,
+    const IntTable& R_Index, const IntTable& G_Index, const IntTable& B_Index,
+    const IntTable& R_Rule,  const IntTable& G_Rule,  const IntTable& B_Rule,
+    std::vector<uint8_t>& outW, int& outWidth, int& outHeight)
+{
+    const int idxRows = R_Index.rows;
+    const int idxCols = R_Index.cols;
+    const int width   = idxCols * hSize;
+    const int height  = idxRows * vSize;
+    outWidth  = width;
+    outHeight = height;
+
+    ContribCache rC = CDMC_BuildClusterContribCache(R_Rule, R_Index, gR, levelArr);
+    ContribCache gC = CDMC_BuildClusterContribCache(G_Rule, G_Index, gG, levelArr);
+    ContribCache bC = CDMC_BuildClusterContribCache(B_Rule, B_Index, gB, levelArr);
+
+    outW.assign(static_cast<size_t>(width) * height * 3, 0);
+
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+    for (int by = 0; by < idxRows; by++) {
+        const int y0 = by * vSize;
+        const int y1 = std::min(y0 + vSize, height);
+        for (int bx = 0; bx < idxCols; bx++) {
+            uint8_t r, g, b;
+            CDMC_WhitePixel(rC, gC, bC,
+                            R_Index.at(by, bx), G_Index.at(by, bx), B_Index.at(by, bx),
+                            r, g, b);
+            const int x0 = bx * hSize;
+            const int x1 = std::min(x0 + hSize, width);
+            for (int y = y0; y < y1; y++) {
+                size_t rowBase = (static_cast<size_t>(y) * width + x0) * 3;
+                for (int x = x0; x < x1; x++) {
+                    outW[rowBase + 0] = b;   // BGR
+                    outW[rowBase + 1] = g;
+                    outW[rowBase + 2] = r;
+                    rowBase += 3;
+                }
+            }
+        }
+    }
+}
+// <<<<<<<<<<<<<<<<<<<<<<<<<<<<<< [TAG:WHITE] <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
 
 // ===================== BIN → 6 張表 =====================
 static bool ParseBinToTables(const std::vector<uint8_t>& raw, const Layout& layout,
@@ -666,8 +770,9 @@ static void PrintUsage(const char* exe)
         "\n"
         "★ 直接顯示到螢幕 (framebuffer):\n"
         "  sudo " << exe << " --flash ./show --color R --gray 20 --fb\n"
-        "  " << exe << " /dev/shm/cdmc.bin --fb --color G --gray 64\n"
-        "  sudo " << exe << " --flash ./show --serve     (常駐: stdin 餵 \"R 20\")\n"
+        "  sudo " << exe << " --flash ./show --color W --gray 100 --fb            [TAG:WHITE] 白(同灰階)\n"
+        "  sudo " << exe << " --flash ./show --color W --gray-r 80 --gray-g 128 --gray-b 100 --fb  [TAG:WHITE-RGB] 白(各自灰階)\n"
+        "  sudo " << exe << " --flash ./show --serve     (常駐: stdin \"R 20\"/\"W 100\"/\"W 80 128 100\")\n"
         "\n"
         "Hardcoded (寫死):\n"
         "  hSize  = " << HARDCODED_HSIZE << "\n"
@@ -681,12 +786,15 @@ static void PrintUsage(const char* exe)
         " }\n"
         "\nOptions:\n"
         "  --fb              直接渲染到 framebuffer 顯示 (預設不再寫 BMP)\n"
-        "  --serve           常駐模式: flash/bin 只讀一次, stdin 每行 \"<R|G|B> <gray>\" 即時顯示\n"
+        "  --serve           常駐模式: flash/bin 只讀一次, stdin 每行即時顯示\n"
         "  --fbdev <path>    framebuffer 裝置 (預設 /dev/fb0)\n"
         "  --vt              顯示前把 console 切到圖形模式 (避免游標/訊息蓋住畫面)\n"
         "  --also-bmp        --fb 時順便輸出 BMP 檔到 outFolder\n"
-        "  --color R/G/B/all 選擇顏色 (--fb 時請給單一 R/G/B)\n"
+        "  --color R/G/B/W/all  選擇顏色 (W=白, R+G+B合併; --fb 時請給單一色)\n"  // [TAG:WHITE]
         "  --gray N          指定灰階 1..255 (--fb 預設 128)\n"
+        "  --gray-r N        [TAG:WHITE-RGB] W 合併時 R 通道灰階 0..255 (0=該色不亮)\n"
+        "  --gray-g N        [TAG:WHITE-RGB] W 合併時 G 通道灰階 0..255\n"
+        "  --gray-b N        [TAG:WHITE-RGB] W 合併時 B 通道灰階 0..255\n"
         "  --rows N          Index 行數 (預設 " << DEFAULT_INDEX_ROWS << ")\n"
         "  --cols N          Index 欄數 (預設 " << DEFAULT_INDEX_COLS << ")\n"
         "  --save-csv        另外輸出 6 張中間 CSV\n"
@@ -721,6 +829,8 @@ int main(int argc, char* argv[])
         int  singleGray = 0;                       // >0 表示只渲染這個灰階
         bool renderR = true, renderG = true, renderB = true;  // --color 控制
         bool colorExplicit = false;
+        bool wantWhite = false;                    // [TAG:WHITE] --color W
+        int  grayR = -1, grayG = -1, grayB = -1;   // [TAG:WHITE-RGB] 三色各自 gray (-1=未指定)
 
         // framebuffer 直顯
         bool fbMode    = false;
@@ -744,6 +854,13 @@ int main(int argc, char* argv[])
             }
             return true;
         };
+        // [TAG:WHITE-RGB] 讀 0..255 的灰階參數
+        auto readGrayArg = [&](int& i, int& dst, const char* name) -> bool {
+            if (++i >= argc) { std::cerr << "[ERROR] " << name << " needs a number.\n"; return false; }
+            dst = std::atoi(argv[i]);
+            if (dst < 0 || dst > 255) { std::cerr << "[ERROR] " << name << " must be 0..255.\n"; return false; }
+            return true;
+        };
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -759,6 +876,10 @@ int main(int argc, char* argv[])
             else if (a == "--rows")           { if (!readIntArg(i, indexRows, "--rows")) return 1; }
             else if (a == "--cols")           { if (!readIntArg(i, indexCols, "--cols")) return 1; }
             else if (a == "--dump-hex")       { if (!readIntArg(i, dumpHexBytes, "--dump-hex")) return 1; }
+            // [TAG:WHITE-RGB] 三色各自灰階；給了任一個就視為要做 White 合併
+            else if (a == "--gray-r")         { if (!readGrayArg(i, grayR, "--gray-r")) return 1; wantWhite = true; colorExplicit = true; }
+            else if (a == "--gray-g")         { if (!readGrayArg(i, grayG, "--gray-g")) return 1; wantWhite = true; colorExplicit = true; }
+            else if (a == "--gray-b")         { if (!readGrayArg(i, grayB, "--gray-b")) return 1; wantWhite = true; colorExplicit = true; }
             else if (a == "--flash-offset") {
                 if (++i >= argc) { std::cerr << "[ERROR] --flash-offset needs a number.\n"; return 1; }
                 flashOffset = static_cast<uint32_t>(std::strtoul(argv[i], nullptr, 0));
@@ -775,15 +896,17 @@ int main(int argc, char* argv[])
                 }
             }
             else if (a == "--color") {
-                if (++i >= argc) { std::cerr << "[ERROR] --color needs R/G/B/all.\n"; return 1; }
+                if (++i >= argc) { std::cerr << "[ERROR] --color needs R/G/B/W/all.\n"; return 1; }
                 std::string c = argv[i];
                 renderR = renderG = renderB = false;
+                wantWhite = false;
                 colorExplicit = true;
                 if      (c == "R" || c == "r") renderR = true;
                 else if (c == "G" || c == "g") renderG = true;
                 else if (c == "B" || c == "b") renderB = true;
+                else if (c == "W" || c == "w") { wantWhite = true; }   // [TAG:WHITE]
                 else if (c == "all" || c == "ALL" || c == "All") { renderR = renderG = renderB = true; }
-                else { std::cerr << "[ERROR] --color must be R/G/B/all.\n"; return 1; }
+                else { std::cerr << "[ERROR] --color must be R/G/B/W/all.\n"; return 1; }
             }
             else { positional.push_back(a); }
         }
@@ -899,6 +1022,13 @@ int main(int argc, char* argv[])
             return (col == 'R') ? R_Rule  : (col == 'G') ? G_Rule  : B_Rule;
         };
 
+        // [TAG:WHITE-RGB] 把「未指定的通道」補成預設灰階 (預設用 --gray，否則 128)
+        const int gWhiteDef = (singleGray > 0) ? singleGray : 128;
+        const bool perChWhite = (grayR >= 0 || grayG >= 0 || grayB >= 0);
+        const int gWR = (grayR >= 0) ? grayR : gWhiteDef;
+        const int gWG = (grayG >= 0) ? grayG : gWhiteDef;
+        const int gWB = (grayB >= 0) ? grayB : gWhiteDef;
+
         // --- 3. (可選) 輸出 CSV / 建立輸出資料夾 (僅在要寫檔時) ---
         std::error_code ec;
         bool willWriteFiles = saveCsv || alsoBmp || (!fbMode && !serveMode);
@@ -954,59 +1084,105 @@ int main(int argc, char* argv[])
             fb.Clear(0);  // 先清成黑底
 
             if (serveMode) {
-                std::cerr << "[SERVE] ready. 每行輸入 \"<R|G|B> <gray>\", 'q' 離開。\n";
+                std::cerr << "[SERVE] ready. \"<R|G|B> <gray>\" 或 \"W <gray>\" 或 \"W <gR> <gG> <gB>\", 'q' 離開。\n";
                 std::cout << "READY" << std::endl;
                 std::string line;
                 while (std::getline(std::cin, line)) {
                     std::istringstream iss(line);
-                    std::string ctok; int g = 0;
+                    std::string ctok;
                     if (!(iss >> ctok)) continue;
                     if (ctok == "q" || ctok == "quit" || ctok == "exit") break;
-                    if (!(iss >> g)) { std::cout << "ERR parse" << std::endl; continue; }
                     char col = (char)std::toupper((unsigned char)ctok[0]);
-                    if (col != 'R' && col != 'G' && col != 'B') { std::cout << "ERR color" << std::endl; continue; }
-                    if (g < 1 || g > 255) { std::cout << "ERR gray" << std::endl; continue; }
+
+                    auto t0 = std::chrono::steady_clock::now();
+
+                    if (col == 'W') {   // [TAG:WHITE][TAG:WHITE-RGB]
+                        int a = 0, b = 0, c = 0;
+                        if (!(iss >> a)) { std::cout << "ERR parse" << std::endl; continue; }
+                        int gr, gg, gb;
+                        if (iss >> b >> c) { gr = a; gg = b; gb = c; }  // "W gR gG gB"
+                        else               { gr = gg = gb = a;       }  // "W gray"
+                        if (gr < 0 || gr > 255 || gg < 0 || gg > 255 || gb < 0 || gb > 255) {
+                            std::cout << "ERR gray" << std::endl; continue;
+                        }
+                        CDMC_RenderWhiteToFB(fb, gr, gg, gb, levels, hSize, vSize,
+                                             R_Index, G_Index, B_Index,
+                                             R_Rule,  G_Rule,  B_Rule);
+                        auto t1 = std::chrono::steady_clock::now();
+                        long us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+                        std::cout << "OK W " << gr << " " << gg << " " << gb
+                                  << " (" << us / 1000.0 << " ms)" << std::endl;
+                    } else if (col == 'R' || col == 'G' || col == 'B') {
+                        int g = 0;
+                        if (!(iss >> g)) { std::cout << "ERR parse" << std::endl; continue; }
+                        if (g < 1 || g > 255) { std::cout << "ERR gray" << std::endl; continue; }
+                        CDMC_RenderOneColorToFB(fb, g, levels, hSize, vSize,
+                                                pickIdx(col), pickRule(col));
+                        auto t1 = std::chrono::steady_clock::now();
+                        long us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+                        std::cout << "OK " << col << " " << g
+                                  << " (" << us / 1000.0 << " ms)" << std::endl;
+                    } else {
+                        std::cout << "ERR color" << std::endl;
+                    }
+                }
+                if (ttyfd >= 0) { ioctl(ttyfd, KDSETMODE, KD_TEXT); ::close(ttyfd); }
+            } else {
+                // 單張顯示
+                if (wantWhite) {   // [TAG:WHITE] / [TAG:WHITE-RGB]
+                    if (!perChWhite && singleGray <= 0)
+                        std::cerr << "[WARN] White 未指定灰階,預設 128\n";
+
+                    auto t0 = std::chrono::steady_clock::now();
+                    CDMC_RenderWhiteToFB(fb, gWR, gWG, gWB, levels, hSize, vSize,
+                                         R_Index, G_Index, B_Index,
+                                         R_Rule,  G_Rule,  B_Rule);
+                    auto t1 = std::chrono::steady_clock::now();
+                    long us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+                    std::cout << "[FB] shown W r=" << gWR << " g=" << gWG << " b=" << gWB
+                              << " in " << us / 1000.0 << " ms\n";
+
+                    if (alsoBmp) {
+                        std::vector<uint8_t> bW; int w = 0, h = 0;
+                        CDMC_RenderWhiteSplitted(gWR, gWG, gWB, levels, hSize, vSize,
+                            R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule, bW, w, h);
+                        char name[80];
+                        std::snprintf(name, sizeof(name), "CDMC_render_W_r%03d_g%03d_b%03d.bmp", gWR, gWG, gWB);
+                        WriteBMP24((outFolder / name).string(), w, h, bW);
+                        std::cout << "[FB] also wrote " << name << "\n";
+                    }
+                } else {
+                    int g = (singleGray > 0) ? singleGray : 128;
+                    if (singleGray <= 0) std::cerr << "[WARN] 未指定 --gray,預設 128\n";
+
+                    char col;
+                    if (colorExplicit) {
+                        int n = (renderR?1:0)+(renderG?1:0)+(renderB?1:0);
+                        if (n != 1) { std::cerr << "[WARN] --fb 請給單一 --color R/G/B/W,改用 R\n"; col = 'R'; }
+                        else col = renderR ? 'R' : (renderG ? 'G' : 'B');
+                    } else {
+                        std::cerr << "[WARN] 未指定 --color,預設 R\n"; col = 'R';
+                    }
 
                     auto t0 = std::chrono::steady_clock::now();
                     CDMC_RenderOneColorToFB(fb, g, levels, hSize, vSize,
                                             pickIdx(col), pickRule(col));
                     auto t1 = std::chrono::steady_clock::now();
                     long us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
-                    std::cout << "OK " << col << " " << g
-                              << " (" << us / 1000.0 << " ms)" << std::endl;
-                }
-                if (ttyfd >= 0) { ioctl(ttyfd, KDSETMODE, KD_TEXT); ::close(ttyfd); }
-            } else {
-                // 單張顯示
-                char col;
-                if (colorExplicit) {
-                    int n = (renderR?1:0)+(renderG?1:0)+(renderB?1:0);
-                    if (n != 1) { std::cerr << "[WARN] --fb 請給單一 --color R/G/B,改用 R\n"; col = 'R'; }
-                    else col = renderR ? 'R' : (renderG ? 'G' : 'B');
-                } else {
-                    std::cerr << "[WARN] 未指定 --color,預設 R\n"; col = 'R';
-                }
-                int g = (singleGray > 0) ? singleGray : 128;
-                if (singleGray <= 0) std::cerr << "[WARN] 未指定 --gray,預設 128\n";
+                    std::cout << "[FB] shown " << col << " gray=" << g
+                              << " in " << us / 1000.0 << " ms\n";
 
-                auto t0 = std::chrono::steady_clock::now();
-                CDMC_RenderOneColorToFB(fb, g, levels, hSize, vSize,
-                                        pickIdx(col), pickRule(col));
-                auto t1 = std::chrono::steady_clock::now();
-                long us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
-                std::cout << "[FB] shown " << col << " gray=" << g
-                          << " in " << us / 1000.0 << " ms\n";
-
-                if (alsoBmp) {
-                    std::vector<uint8_t> bR, bG, bB; int w = 0, h = 0;
-                    CDMC_RenderOneGraySplitted(g, levels, hSize, vSize,
-                        R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule,
-                        bR, bG, bB, w, h);
-                    const std::vector<uint8_t>& src = (col=='R')?bR:(col=='G')?bG:bB;
-                    char name[64];
-                    std::snprintf(name, sizeof(name), "CDMC_render_%c_g%03d.bmp", col, g);
-                    WriteBMP24((outFolder / name).string(), w, h, src);
-                    std::cout << "[FB] also wrote " << name << "\n";
+                    if (alsoBmp) {
+                        std::vector<uint8_t> bR, bG, bB; int w = 0, h = 0;
+                        CDMC_RenderOneGraySplitted(g, levels, hSize, vSize,
+                            R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule,
+                            bR, bG, bB, w, h);
+                        const std::vector<uint8_t>& src = (col=='R')?bR:(col=='G')?bG:bB;
+                        char name[64];
+                        std::snprintf(name, sizeof(name), "CDMC_render_%c_g%03d.bmp", col, g);
+                        WriteBMP24((outFolder / name).string(), w, h, src);
+                        std::cout << "[FB] also wrote " << name << "\n";
+                    }
                 }
                 // 注意: 單張模式 --vt 時刻意「不」還原 KD_TEXT,讓畫面留在螢幕上。
                 if (ttyfd >= 0) ::close(ttyfd);
@@ -1018,8 +1194,23 @@ int main(int argc, char* argv[])
         }
 
         // ============================================================
-        // --- 4. 渲染 BMP (原本行為,未改) ---
+        // --- 4. 渲染 BMP ---
         // ============================================================
+
+        // [TAG:WHITE-RGB] White + 三色各自灰階 => 只輸出一張合併 BMP
+        if (wantWhite && perChWhite) {
+            std::vector<uint8_t> bufW; int w = 0, h = 0;
+            CDMC_RenderWhiteSplitted(gWR, gWG, gWB, levels, hSize, vSize,
+                R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule, bufW, w, h);
+            char name[80];
+            std::snprintf(name, sizeof(name), "CDMC_render_W_r%03d_g%03d_b%03d.bmp", gWR, gWG, gWB);
+            WriteBMP24((outFolder / name).string(), w, h, bufW);
+            std::cout << "[Done] White(per-channel) BMP: " << (outFolder / name).string()
+                      << " (" << w << " x " << h << ")\n";
+            return 0;
+        }
+
+        // 其餘 (單色 R/G/B、或 White 同灰階掃描) 走灰階列表
         std::vector<int> grayLevels;
         if (singleGray > 0) grayLevels = { singleGray };
         else                grayLevels = { 20, 32, 64, 96, 128, 192, 224 };
@@ -1030,6 +1221,7 @@ int main(int argc, char* argv[])
         std::cout << "[Block ] " << hSize << " x " << vSize << "\n";
         std::cout << "[Color ] "
                   << (renderR ? "R " : "") << (renderG ? "G " : "") << (renderB ? "B " : "")
+                  << (wantWhite ? "W " : "")                                  // [TAG:WHITE]
                   << "\n[Grays ] ";
         for (size_t i = 0; i < grayLevels.size(); ++i)
             std::cout << grayLevels[i] << (i + 1 < grayLevels.size() ? "," : "\n");
@@ -1040,6 +1232,19 @@ int main(int argc, char* argv[])
         {
             std::cout << "[Render] gray = " << gl << " ... " << std::flush;
 
+            char name[64];
+
+            // [TAG:WHITE] 白畫面 (同灰階) BMP
+            if (wantWhite) {
+                std::vector<uint8_t> bufW; int w = 0, h = 0;
+                CDMC_RenderWhiteSplitted(gl, gl, gl, levels, hSize, vSize,
+                    R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule, bufW, w, h);
+                std::snprintf(name, sizeof(name), "CDMC_render_W_g%03d.bmp", gl);
+                WriteBMP24((outFolder / name).string(), w, h, bufW);
+                std::cout << "done W (" << w << " x " << h << ")\n";
+                continue;
+            }
+
             std::vector<uint8_t> bufR, bufG, bufB;
             int w = 0, h = 0;
 
@@ -1049,7 +1254,6 @@ int main(int argc, char* argv[])
                 R_Rule,  G_Rule,  B_Rule,
                 bufR, bufG, bufB, w, h);
 
-            char name[64];
             if (renderR) {
                 std::snprintf(name, sizeof(name), "CDMC_render_R_g%03d.bmp", gl);
                 WriteBMP24((outFolder / name).string(), w, h, bufR);
