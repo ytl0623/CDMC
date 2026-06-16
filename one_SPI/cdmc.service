@@ -1,0 +1,18 @@
+[Unit]
+Description=CDMC Control Daemon (UART -> SPI flash / framebuffer display)
+# 等桌面 (gdm) 起來、建立好 /dev/fb0 之後才啟動
+After=gdm.service
+Wants=gdm.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
+ExecStart=/home/auo/Desktop/CDMC/one_SPI/cdmc_daemon
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target
