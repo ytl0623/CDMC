@@ -1,13 +1,16 @@
 [Unit]
 Description=CDMC Control Daemon (UART -> SPI flash / framebuffer display)
-# 等桌面 (gdm) 起來、建立好 /dev/fb0 之後才啟動
-After=gdm.service
-Wants=gdm.service
+# 移除 gdm，改為等待基本的系統網路與多使用者環境準備就緒
+After=network.target multi-user.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
+
+# 加入檢查機制：等待 /dev/fb0 出現最多 10 秒，避免 daemon 太早啟動而崩潰
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 10); do if [ -e /dev/fb0 ]; then exit 0; fi; sleep 1; done; exit 1'
+
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/cdmc_daemon
 Restart=on-failure
 RestartSec=3
@@ -15,4 +18,5 @@ StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=graphical.target
+# 設定為在多使用者模式（無圖形介面的標準模式）下開機啟動
+WantedBy=multi-user.target
