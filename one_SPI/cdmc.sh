@@ -28,10 +28,6 @@ SERVICE_DST="/etc/systemd/system/cdmc.service"
 SERVICE_NAME="cdmc.service"
 # ──────────────────────────────────────────────────────────
 
-echo "============================================"
-echo " Rebuild cdmc_bin_to_bmp + cdmc_daemon + service"
-echo "============================================"
-
 # 0) 必須 root
 if [ "$(id -u)" -ne 0 ]; then
     echo "[ERR] 請用 sudo 執行：sudo ./cdmc.sh"
@@ -67,12 +63,12 @@ fi
 
 # 4) reload systemd 設定
 echo
-echo "[4/6] systemctl daemon-reload ..."
+echo "[4/6] daemon-reload ${SERVICE_NAME} ..."
 systemctl daemon-reload
 
 # 5) 確保開機自啟
 echo
-echo "[5/6] enable (開機自啟) ..."
+echo "[5/6] enable ${SERVICE_NAME} ..."
 systemctl enable "${SERVICE_NAME}" 2>/dev/null || true
 
 # 6) 重啟 service 套用新的 daemon
@@ -83,16 +79,9 @@ sleep 1
 
 # ─── 結果檢查 ─────────────────────────────────────────────
 echo
-echo "============================================"
-echo " 狀態檢查"
-echo "============================================"
 echo "is-enabled : $(systemctl is-enabled ${SERVICE_NAME} 2>/dev/null)"
 echo "is-active  : $(systemctl is-active  ${SERVICE_NAME} 2>/dev/null)"
 echo
 systemctl status "${SERVICE_NAME}" --no-pager -l | head -n 12
 echo
-echo "最近 log（journalctl 末 15 行）："
-journalctl -u "${SERVICE_NAME}" -n 15 --no-pager
-echo
-echo "[完成] 若 is-active = active，daemon 已用新版本在跑。"
-echo "       即時看 log： journalctl -u ${SERVICE_NAME} -f"
+journalctl -u "${SERVICE_NAME}" -f

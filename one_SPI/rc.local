@@ -1,0 +1,7 @@
+#!/bin/bash
+
+# 在背景啟動 Xorg 以喚醒顯示通道與 /dev/fb0
+sudo Xorg :0 -allowMouseOpenFail &
+
+exit 0
+
