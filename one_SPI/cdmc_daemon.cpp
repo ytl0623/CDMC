@@ -160,6 +160,20 @@ static bool send_ack(int fd, const uint8_t* frame) {
     return ok;
 }
 
+// ─── 回結果：成功 → 原樣 echo；失敗 → 第2 byte 改成 0xFF ───
+//   ok=true  : 回 [cmd, val]   (= 原 frame，PC 比對成功)
+//   ok=false : 回 [cmd, 0xFF]  (PC 收到就知道這命令執行失敗)
+static bool send_result(int fd, const uint8_t* frame, bool ok) {
+    uint8_t out[2] = { frame[0], ok ? frame[1] : (uint8_t)0xFF };
+    bool sent = write_full(fd, out, 2);
+    if (sent)
+        fprintf(stderr, "[%s] reply %02X %02X\n",
+                ok ? "ACK " : "FAIL", out[0], out[1]);
+    else
+        fprintf(stderr, "[ERR ] reply failed\n");
+    return sent;
+}
+
 // ─── 執行外部程式 ──────────────────────────────────
 static int run_cmd(const char* desc, const char* cmd) {
     fprintf(stderr, "\n[RUN] %s -> %s\n", desc, cmd);
@@ -182,24 +196,24 @@ static int run_cmd(const char* desc, const char* cmd) {
 //   gray 0 代表該通道不亮(黑);1~255 為正常灰階。
 //   回傳 exit code (0 = 成功)。
 static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
-    static bool gdm_stopped = false;
-    if (!gdm_stopped) {
-        fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
-        // gdm3 停不掉就退而求其次停 display-manager；都失敗也不擋後面
-        run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true");
-        sleep(2);            // 等 Xorg 放掉 fb0 (你的機器停 gdm 後 fb0 會保留)
-        gdm_stopped = true;
-    }
+    // static bool gdm_stopped = false;
+    // if (!gdm_stopped) {
+    //     fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
+    //     // gdm3 停不掉就退而求其次停 display-manager；都失敗也不擋後面
+    //     run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true");
+    //     sleep(2);            // 等 Xorg 放掉 fb0 (你的機器停 gdm 後 fb0 會保留)
+    //     gdm_stopped = true;
+    // }
     
     char cmd[384];
 #if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp --flash %s --color W "
+        "./cdmc_bin_to_bmp test.bin %s --color W "
         "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s --vt",
         SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #else
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp --flash %s --color W "
+        "./cdmc_bin_to_bmp test.bin %s --color W "
         "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s",
         SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #endif
@@ -272,31 +286,35 @@ int main() {
         case CMD_UART_RECV:                   // ready send bin
             fprintf(stderr, "[ACT ] Closing UART, running ./uart ...\n");
             close(fd);
-            run_cmd("UART_RECV", "./uart");
-            fd = open_serial();
-            if (fd < 0) {
-                fprintf(stderr, "[FATAL] Cannot reopen %s\n", PORT);
-                return 1;
+            {
+                int rc = run_cmd("UART_RECV", "./uart");
+                fd = open_serial();
+                if (fd < 0) {
+                    fprintf(stderr, "[FATAL] Cannot reopen %s\n", PORT);
+                    return 1;
+                }
+                delay_before_ack();
+                send_result(fd, frame, rc == 0);   // 失敗回 FF
             }
-            delay_before_ack();
-            send_ack(fd, frame);
             fprintf(stderr, "[OK  ] Listening again...\n");
             break;
 
         case CMD_SPI_WRITE:                   // write FLASH
-            run_cmd("SPI_WRITE", "./SPIwrite test.bin");
+        {
+            int rc = run_cmd("SPI_WRITE", "./SPIwrite test.bin");
             delay_before_ack();
-            send_ack(fd, frame);              // 燒錄完成後回 ACK
+            send_result(fd, frame, rc == 0);   // 燒錄失敗回 FF
             break;
+        }
 
         case CMD_FLASH2BMP:                   // CDMC BMP (全部灰階/顏色)
-            run_cmd("FLASH2BMP",
-                "./cdmc_bin_to_bmp --flash ./bmp");
+        {
+            int rc = run_cmd("FLASH2BMP", "./cdmc_bin_to_bmp test.bin ./bmp");
             delay_before_ack();
-            send_ack(fd, frame);              // 轉檔完成後回 ACK
+            send_result(fd, frame, rc == 0);   // 轉檔失敗回 FF
             break;
+        }
 
-        // ★ 0x04：只記錄 R_val，不顯示，但仍回 ACK ★
         case CMD_SET_R:
             R_val = val;
             fprintf(stderr, "[ACT ] Set R_val=%d (不顯示)\n", (int)R_val);
@@ -304,7 +322,6 @@ int main() {
             send_ack(fd, frame);
             break;
 
-        // ★ 0x05：只記錄 G_val，不顯示，但仍回 ACK ★
         case CMD_SET_G:
             G_val = val;
             fprintf(stderr, "[ACT ] Set G_val=%d (不顯示)\n", (int)G_val);
@@ -312,16 +329,15 @@ int main() {
             send_ack(fd, frame);
             break;
 
-        // ★ 0x06：記錄 B_val，並用 (R_val,G_val,B_val) 合併顯示 ★
         case CMD_SHOW_RGB:
         {
             B_val = val;
             fprintf(stderr, "[ACT ] Show MERGE  R=%d  G=%d  B=%d\n",
                     (int)R_val, (int)G_val, (int)B_val);
-            run_show_rgb(R_val, G_val, B_val);   // 渲染 + 直接顯示
+            int rc = run_show_rgb(R_val, G_val, B_val);   // 渲染 + 顯示
 
             delay_before_ack();
-            send_ack(fd, frame);                 // 動作完成後回傳同一組 2 bytes
+            send_result(fd, frame, rc == 0);   // 顯示失敗(含 fb0 開不起來)回 FF
 
             R_val = 0; G_val = 0; B_val = 0;
             break;
