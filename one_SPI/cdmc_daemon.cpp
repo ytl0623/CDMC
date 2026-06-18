@@ -75,7 +75,7 @@ static const uint8_t EXPECT_VALUE  = 0x01;  // 00~03 的 txBytes[1] 固定 0x01
 #define RESET_DOES_REBOOT 0
 
 static void delay_before_ack() {
-    //usleep(300 * 1000);   // 300ms：撐住 PC 字串版「關TX埠→開RX埠」的空窗
+    usleep(300 * 1000);   // 300ms：撐住 PC 字串版「關TX埠→開RX埠」的空窗
 }
 
 // ─── 開 UART ────────────────────────────────────
@@ -196,14 +196,14 @@ static int run_cmd(const char* desc, const char* cmd) {
 //   gray 0 代表該通道不亮(黑);1~255 為正常灰階。
 //   回傳 exit code (0 = 成功)。
 static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
-    // static bool gdm_stopped = false;
-    // if (!gdm_stopped) {
-    //     fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
-    //     // gdm3 停不掉就退而求其次停 display-manager；都失敗也不擋後面
-    //     run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true");
-    //     sleep(2);            // 等 Xorg 放掉 fb0 (你的機器停 gdm 後 fb0 會保留)
-    //     gdm_stopped = true;
-    // }
+    static bool gdm_stopped = false;
+    if (!gdm_stopped) {
+        fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
+        // gdm3 停不掉就退而求其次停 display-manager；都失敗也不擋後面
+        run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true");
+        sleep(2);            // 等 Xorg 放掉 fb0 (你的機器停 gdm 後 fb0 會保留)
+        gdm_stopped = true;
+    }
     
     char cmd[384];
 #if USE_VT_GRAPHICS
