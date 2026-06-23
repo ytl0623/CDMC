@@ -53,8 +53,8 @@ namespace fs = std::filesystem;
 static constexpr int INDEX_BITS_PER_VALUE = 14;
 static constexpr int RULE_ROWS            = 16384;
 static constexpr int RULE_COLS            = 21;
-static constexpr int DEFAULT_INDEX_ROWS   = 360;   // 360
-static constexpr int DEFAULT_INDEX_COLS   = 1092;  // 1092
+static constexpr int DEFAULT_INDEX_ROWS   = 660;   // 360
+static constexpr int DEFAULT_INDEX_COLS   = 1036;  // 1092
 
 static constexpr int HARDCODED_HSIZE     = 1;
 static constexpr int HARDCODED_VSIZE     = 1;
