@@ -1,36 +1,6 @@
 // cdmc_daemon.cpp
 // g++ -O2 -Wall cdmc_daemon.cpp -o cdmc_daemon
 // sudo ./cdmc_daemon
-//
-// ★ 命令定義「以 PC 端 RunClustering3 為主」★
-//   PC 送出 2-byte frame = [ txBytes[0]=命令 , txBytes[1]=值 ]
-//   NX 每收到一個有效命令、且把對應動作做完後，
-//   必須把「收到的同一組 2 bytes 原樣回傳」當作 ACK。
-//
-//   對應 RunClustering3：
-//     txBytes[0]=0x00, txBytes[1]=0x01   reset            -> 軟重置
-//     txBytes[0]=0x01, txBytes[1]=0x01   ready send bin    -> ./uart 收 bin
-//     txBytes[0]=0x02, txBytes[1]=0x01   write FLASH       -> ./SPIwrite
-//     txBytes[0]=0x03, txBytes[1]=0x01   CDMC BMP          -> ./cdmc_bin_to_bmp
-//
-//   ★★ 顯示流程改為「先累積 R/G/B 灰階，最後一次合併顯示」★★
-//     txBytes[0]=0x04, txBytes[1]=gray   記錄 R_val = gray  (不顯示，只回 ACK)
-//     txBytes[0]=0x05, txBytes[1]=gray   記錄 G_val = gray  (不顯示，只回 ACK)
-//     txBytes[0]=0x06, txBytes[1]=gray   記錄 B_val = gray，
-//                                        並用 (R_val, G_val, B_val) 三個各自的灰階
-//                                        合併成一張白畫面，直接顯示到螢幕，再回 ACK
-//
-//   範例：PC 依序送  04 64 / 05 64 / 06 64  (64 = 100 十進位)
-//         => 顯示 R=100, G=100, B=100 合併的畫面。
-//         三個灰階可以不同，例如 04 50 / 05 80 / 06 64
-//         => 顯示 R=80(0x50), G=128(0x80), B=100(0x64) 合併的畫面。
-//
-//   ※ 為什麼不用 --color W --gray N？
-//     因為那會讓 R/G/B 三色「同一個灰階」。這裡三色灰階可不同，
-//     所以呼叫 cdmc_bin_to_bmp 時用 --gray-r / --gray-g / --gray-b 分別指定。
-//
-// ★★ 顯示方式：cdmc_bin_to_bmp --fb 直接寫 /dev/fb0 ★★
-//   (route 1：開機進桌面 -> 背景 stop gdm 讓 fb0 留著且不被桌面蓋 -> 再跑本 daemon)
 
 #include <cstdio>
 #include <cstdint>
@@ -68,6 +38,11 @@ static const uint8_t CMD_FLASH2BMP = 0x03;  // CDMC BMP (全部灰階/顏色)
 static const uint8_t CMD_SET_R     = 0x04;  // 記錄 R_val (不顯示)
 static const uint8_t CMD_SET_G     = 0x05;  // 記錄 G_val (不顯示)
 static const uint8_t CMD_SHOW_RGB  = 0x06;  // 記錄 B_val + 合併顯示 (R_val,G_val,B_val)
+
+// ★ ori 顯示流程 (val = 灰階, 純色不內插) ★
+static const uint8_t CMD_SET_R_ORI  = 0x07;  // 記錄 R_ori (不顯示)
+static const uint8_t CMD_SET_G_ORI  = 0x08;  // 記錄 G_ori (不顯示)
+static const uint8_t CMD_SHOW_ORI   = 0x09;  // 記錄 B_ori + 純色顯示
 
 static const uint8_t EXPECT_VALUE  = 0x01;  // 00~03 的 txBytes[1] 固定 0x01
 
@@ -191,21 +166,25 @@ static int run_cmd(const char* desc, const char* cmd) {
     return -1;
 }
 
+// ─── 確保 framebuffer 可用：第一次顯示前先停 gdm 釋放 fb0 ───
+static void ensure_fb_free() {
+    static bool gdm_stopped = false;
+    if (gdm_stopped) return;
+    fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
+    run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true");
+    sleep(2);            // 等 Xorg 放掉 fb0
+    gdm_stopped = true;
+}
+
 // ─── 合併顯示：R_val / G_val / B_val 三個各自灰階，合併成白畫面直接上螢幕 ──
 //   呼叫 cdmc_bin_to_bmp 的 --color W + --gray-r/--gray-g/--gray-b (三色各自灰階)。
 //   gray 0 代表該通道不亮(黑);1~255 為正常灰階。
 //   回傳 exit code (0 = 成功)。
 static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
-    static bool gdm_stopped = false;
-    if (!gdm_stopped) {
-        fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
-        // gdm3 停不掉就退而求其次停 display-manager；都失敗也不擋後面
-        run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true");
-        sleep(2);            // 等 Xorg 放掉 fb0 (你的機器停 gdm 後 fb0 會保留)
-        gdm_stopped = true;
-    }
+    ensure_fb_free();
     
     char cmd[384];
+
 #if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
         "./cdmc_bin_to_bmp test.bin %s --color W "
@@ -221,6 +200,33 @@ static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     int rc = run_cmd("RENDER+SHOW(RGB-merge)", cmd);
     if (rc != 0) {
         fprintf(stderr, "[ERR ] render/show failed (code=%d)\n", rc);
+        return rc;
+    }
+    return 0;
+}
+
+// ─── ori 顯示：第一次拍攝, 純色不內插, 直接上螢幕 ──
+//   對應: sudo ./cdmc_bin_to_bmp --flash ./show --fb --ori -r N -g N -b N
+//   gray 0 = 該通道不亮(黑)。回傳 exit code (0 = 成功)。
+static int run_show_ori(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
+    ensure_fb_free();
+
+    char cmd[384];
+#if USE_VT_GRAPHICS
+    std::snprintf(cmd, sizeof(cmd),
+        "./cdmc_bin_to_bmp test.bin %s --fb --ori "
+        "-r %d -g %d -b %d --fbdev %s --vt",
+        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
+#else
+    std::snprintf(cmd, sizeof(cmd),
+        "./cdmc_bin_to_bmp test.bin %s --fb --ori "
+        "-r %d -g %d -b %d --fbdev %s",
+        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
+#endif
+
+    int rc = run_cmd("RENDER+SHOW(ORI)", cmd);
+    if (rc != 0) {
+        fprintf(stderr, "[ERR ] ori render/show failed (code=%d)\n", rc);
         return rc;
     }
     return 0;
@@ -242,12 +248,26 @@ int main() {
 
     int fd = open_serial();
     if (fd < 0) return 1;
+
+    // 啟動時先讀一次 SPI Flash
+    {
+        int rc = run_cmd("STARTUP_SPI_READ", "./SPIread");
+        if (rc != 0)
+            fprintf(stderr, "[WARN] 啟動讀取 SPIread 失敗 (code=%d)，繼續啟動\n", rc);
+        else
+            fprintf(stderr, "[OK  ] 啟動讀取 SPIread 完成\n");
+    }
+    
     fprintf(stderr, "[OK] Listening...\n");
 
     // ★ 累積三通道灰階的狀態 (預設 0 = 該通道黑) ★
     uint8_t R_val = 0;
     uint8_t G_val = 0;
     uint8_t B_val = 0;
+
+    uint8_t R_ori = 0;
+    uint8_t G_ori = 0;
+    uint8_t B_ori = 0;
 
     while (true) {
         uint8_t frame[2];
@@ -340,6 +360,34 @@ int main() {
             send_result(fd, frame, rc == 0);   // 顯示失敗(含 fb0 開不起來)回 FF
 
             R_val = 0; G_val = 0; B_val = 0;
+            break;
+        }
+
+        case CMD_SET_R_ORI:
+            R_ori = val;
+            fprintf(stderr, "[ACT ] Set R_ori=%d (不顯示)\n", (int)R_ori);
+            delay_before_ack();
+            send_ack(fd, frame);
+            break;
+
+        case CMD_SET_G_ORI:
+            G_ori = val;
+            fprintf(stderr, "[ACT ] Set G_ori=%d (不顯示)\n", (int)G_ori);
+            delay_before_ack();
+            send_ack(fd, frame);
+            break;
+
+        case CMD_SHOW_ORI:
+        {
+            B_ori = val;
+            fprintf(stderr, "[ACT ] Show ORI  R=%d  G=%d  B=%d\n",
+                    (int)R_ori, (int)G_ori, (int)B_ori);
+            int rc = run_show_ori(R_ori, G_ori, B_ori);   // 純色顯示
+
+            delay_before_ack();
+            send_result(fd, frame, rc == 0);   // 顯示失敗回 FF
+
+            R_ori = 0; G_ori = 0; B_ori = 0;
             break;
         }
 

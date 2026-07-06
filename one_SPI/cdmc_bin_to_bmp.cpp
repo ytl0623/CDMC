@@ -53,8 +53,8 @@ namespace fs = std::filesystem;
 static constexpr int INDEX_BITS_PER_VALUE = 14;
 static constexpr int RULE_ROWS            = 16384;
 static constexpr int RULE_COLS            = 21;
-static constexpr int DEFAULT_INDEX_ROWS   = 660;   // 360
-static constexpr int DEFAULT_INDEX_COLS   = 1036;  // 1092
+static constexpr int DEFAULT_INDEX_ROWS   = 360;   // 360 660
+static constexpr int DEFAULT_INDEX_COLS   = 1092;  // 1092 1036
 
 static constexpr int HARDCODED_HSIZE     = 1;
 static constexpr int HARDCODED_VSIZE     = 1;
@@ -758,6 +758,51 @@ static bool ParseBinToTables(const std::vector<uint8_t>& raw, const Layout& layo
     return true;
 }
 
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>> [TAG:ORI] >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+// 第一次拍攝 (原始)：不查 rule、不做線性內插，直接把指定灰階當「純色」填滿。
+//   gR / gG / gB = R / G / B 三通道的灰階 (0 = 該通道不亮)。
+//   例：gR=gG=gB=20 => 整片 RGB(20,20,20) 的 gray20 白畫面。
+//   幾何沿用 index 維度 (idxRows x vSize, idxCols x hSize) 置中，方便跟校正後對齊。
+void CDMC_RenderOriToFB(Framebuffer& fb,
+                        int gR, int gG, int gB,
+                        int hSize, int vSize,
+                        const IntTable& refIndex)
+{
+    const int imgW = refIndex.cols * hSize;
+    const int imgH = refIndex.rows * vSize;
+    const int offX = (fb.sw > imgW) ? (fb.sw - imgW) / 2 : 0;
+    const int offY = (fb.sh > imgH) ? (fb.sh - imgH) / 2 : 0;
+
+    const uint8_t r = (uint8_t)CDMC_Clamp8(gR);
+    const uint8_t g = (uint8_t)CDMC_Clamp8(gG);
+    const uint8_t b = (uint8_t)CDMC_Clamp8(gB);
+    fb.PutBlock(offX, offY, imgW, imgH, fb.Pack(r, g, b));
+}
+
+// [TAG:ORI] 純色填滿成 BGR buffer (給 --also-bmp / 非 --fb 寫檔用)
+void CDMC_RenderOriSplitted(int gR, int gG, int gB,
+                            int hSize, int vSize,
+                            const IntTable& refIndex,
+                            std::vector<uint8_t>& outW, int& outWidth, int& outHeight)
+{
+    const int width  = refIndex.cols * hSize;
+    const int height = refIndex.rows * vSize;
+    outWidth  = width;
+    outHeight = height;
+
+    const uint8_t r = (uint8_t)CDMC_Clamp8(gR);
+    const uint8_t g = (uint8_t)CDMC_Clamp8(gG);
+    const uint8_t b = (uint8_t)CDMC_Clamp8(gB);
+
+    outW.assign(static_cast<size_t>(width) * height * 3, 0);
+    for (size_t i = 0; i + 2 < outW.size(); i += 3) {
+        outW[i + 0] = b;   // BGR
+        outW[i + 1] = g;
+        outW[i + 2] = r;
+    }
+}
+// <<<<<<<<<<<<<<<<<<<<<<<<<<<<<< [TAG:ORI] <<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
 // ===================== Main =====================
 static void PrintUsage(const char* exe)
 {
@@ -830,6 +875,7 @@ int main(int argc, char* argv[])
         bool renderR = true, renderG = true, renderB = true;  // --color 控制
         bool colorExplicit = false;
         bool wantWhite = false;                    // [TAG:WHITE] --color W
+        bool oriMode = false;                      // [TAG:ORI] 第一次拍攝, 純色不內插
         int  grayR = -1, grayG = -1, grayB = -1;   // [TAG:WHITE-RGB] 三色各自 gray (-1=未指定)
 
         // framebuffer 直顯
@@ -880,6 +926,10 @@ int main(int argc, char* argv[])
             else if (a == "--gray-r")         { if (!readGrayArg(i, grayR, "--gray-r")) return 1; wantWhite = true; colorExplicit = true; }
             else if (a == "--gray-g")         { if (!readGrayArg(i, grayG, "--gray-g")) return 1; wantWhite = true; colorExplicit = true; }
             else if (a == "--gray-b")         { if (!readGrayArg(i, grayB, "--gray-b")) return 1; wantWhite = true; colorExplicit = true; }
+            else if (a == "--ori")            { oriMode = true; }
+            else if (a == "-r")               { if (!readGrayArg(i, grayR, "-r")) return 1; oriMode = true; }
+            else if (a == "-g")               { if (!readGrayArg(i, grayG, "-g")) return 1; oriMode = true; }
+            else if (a == "-b")               { if (!readGrayArg(i, grayB, "-b")) return 1; oriMode = true; }
             else if (a == "--flash-offset") {
                 if (++i >= argc) { std::cerr << "[ERROR] --flash-offset needs a number.\n"; return 1; }
                 flashOffset = static_cast<uint32_t>(std::strtoul(argv[i], nullptr, 0));
@@ -948,10 +998,10 @@ int main(int argc, char* argv[])
         std::string baseName;
 
         if (fromFlash) {
-#ifdef NO_FLASH
+        #ifdef NO_FLASH
             std::cerr << "[ERROR] Flash mode disabled at compile time (NO_FLASH).\n";
             return 30;
-#else
+        #else
             uint32_t checksum = 0;
             if (!ReadFlashViaFt4222(raw,
                                     static_cast<std::size_t>(FLASH_SIZE) - flashOffset,
@@ -968,7 +1018,7 @@ int main(int argc, char* argv[])
                 }
             }
             baseName = "flash_dump";
-#endif
+        #endif
         } else {
             if (!fs::exists(binPath)) {
                 std::cerr << "[ERROR] File not found: " << binPath.string() << "\n";
@@ -1028,6 +1078,10 @@ int main(int argc, char* argv[])
         const int gWR = (grayR >= 0) ? grayR : gWhiteDef;
         const int gWG = (grayG >= 0) ? grayG : gWhiteDef;
         const int gWB = (grayB >= 0) ? grayB : gWhiteDef;
+        // [TAG:ORI] 純色: 未指定的通道 = 0 (該色不亮)
+        const int gOR = (grayR >= 0) ? grayR : 0;
+        const int gOG = (grayG >= 0) ? grayG : 0;
+        const int gOB = (grayB >= 0) ? grayB : 0;
 
         // --- 3. (可選) 輸出 CSV / 建立輸出資料夾 (僅在要寫檔時) ---
         std::error_code ec;
@@ -1128,8 +1182,28 @@ int main(int argc, char* argv[])
                 }
                 if (ttyfd >= 0) { ioctl(ttyfd, KDSETMODE, KD_TEXT); ::close(ttyfd); }
             } else {
+                if (oriMode) {                       // [TAG:ORI] 第一次拍攝: 純色, 不內插
+                    if (gOR == 0 && gOG == 0 && gOB == 0)
+                        std::cerr << "[WARN] --ori 三通道皆 0,畫面為全黑\n";
+
+                    auto t0 = std::chrono::steady_clock::now();
+                    CDMC_RenderOriToFB(fb, gOR, gOG, gOB, hSize, vSize, R_Index);
+                    auto t1 = std::chrono::steady_clock::now();
+                    long us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+                    std::cout << "[FB] shown ORI r=" << gOR << " g=" << gOG << " b=" << gOB
+                              << " in " << us / 1000.0 << " ms\n";
+
+                    if (alsoBmp) {
+                        std::vector<uint8_t> bW; int w = 0, h = 0;
+                        CDMC_RenderOriSplitted(gOR, gOG, gOB, hSize, vSize, R_Index, bW, w, h);
+                        char name[80];
+                        std::snprintf(name, sizeof(name), "CDMC_ori_r%03d_g%03d_b%03d.bmp", gOR, gOG, gOB);
+                        WriteBMP24((outFolder / name).string(), w, h, bW);
+                        std::cout << "[FB] also wrote " << name << "\n";
+                    }
+                }
                 // 單張顯示
-                if (wantWhite) {   // [TAG:WHITE] / [TAG:WHITE-RGB]
+                else if (wantWhite) {   // [TAG:WHITE] / [TAG:WHITE-RGB]
                     if (!perChWhite && singleGray <= 0)
                         std::cerr << "[WARN] White 未指定灰階,預設 128\n";
 
@@ -1196,6 +1270,18 @@ int main(int argc, char* argv[])
         // ============================================================
         // --- 4. 渲染 BMP ---
         // ============================================================
+        
+        // [TAG:ORI] 第一次拍攝: 純色, 不內插 => 直接輸出一張 BMP
+        if (oriMode) {
+            std::vector<uint8_t> bufW; int w = 0, h = 0;
+            CDMC_RenderOriSplitted(gOR, gOG, gOB, hSize, vSize, R_Index, bufW, w, h);
+            char name[80];
+            std::snprintf(name, sizeof(name), "CDMC_ori_r%03d_g%03d_b%03d.bmp", gOR, gOG, gOB);
+            WriteBMP24((outFolder / name).string(), w, h, bufW);
+            std::cout << "[Done] ORI BMP: " << (outFolder / name).string()
+                      << " (" << w << " x " << h << ")\n";
+            return 0;
+        }
 
         // [TAG:WHITE-RGB] White + 三色各自灰階 => 只輸出一張合併 BMP
         if (wantWhite && perChWhite) {

@@ -76,7 +76,7 @@ int main(void) {
     printf("--- 開始執行 64Mb Flash 完整讀取 (Standard Single SPI) ---\n");
     printf("讀取指令: 0x03, Chunk Size: %d bytes\n", CHUNK_SIZE);
     
-    FILE *fp = fopen("flash_dump.bin", "wb");
+    FILE *fp = fopen("test.bin", "wb");
     if (!fp) {
         printf("無法建立檔案\n");
         return -1;
