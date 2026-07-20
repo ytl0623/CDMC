@@ -53,18 +53,20 @@ namespace fs = std::filesystem;
 static constexpr int INDEX_BITS_PER_VALUE = 14;
 static constexpr int RULE_ROWS            = 16384;
 static constexpr int RULE_COLS            = 21;
-static constexpr int DEFAULT_INDEX_ROWS   = 360;   // 360 660
-static constexpr int DEFAULT_INDEX_COLS   = 1092;  // 1092 1036
+static constexpr int DEFAULT_INDEX_ROWS   = 660;   // 360 660
+static constexpr int DEFAULT_INDEX_COLS   = 1036;  // 1092 1036
 
 static constexpr int HARDCODED_HSIZE     = 1;
 static constexpr int HARDCODED_VSIZE     = 1;
 static constexpr int HARDCODED_LEVELS[7] = { 20, 32, 64, 96, 128, 192, 224 };
 
-// Flash (對齊 fullbin_to_csv_wo_header.cpp / SPI_read.c)
+// Flash (對齊 SPI_read.c：QSPI 讀取 + 尾端 4-byte checksum)
 #ifndef NO_FLASH
-#define CMD_READ_DATA    0x03           // Standard SPI Read (不需 dummy byte)
-#define FLASH_SIZE       0x800000       // 8 MB
-#define CHUNK_SIZE       32768          // 32 KB
+#define CMD_QUAD_READ_6B 0x6B           // 1-1-4 mode: 指令(1)+地址(3)+Dummy(1)
+#define FLASH_SIZE       4621936        // 1036x660: 4621932(資料) + 4(checksum)
+                                        // 1092x360 版本改成 3096072 + 4
+#define CHUNK_SIZE       32768          // 每次讀取 32KB
+#define CHECKSUM_BYTES   4              // 尾端 32-bit checksum
 #endif
 
 // ===================== IntTable (flat vector) =====================
@@ -186,14 +188,17 @@ static bool SaveTableCsv(const IntTable& t, const fs::path& filePath, int rowLim
     return true;
 }
 
-// ===================== Flash 讀取 (Standard Single SPI, 對齊 SPI_read.c) =====================
+// ===================== Flash 讀取 (QSPI 1-1-4, 對齊 SPI_read.c) =====================
 #ifndef NO_FLASH
+// 讀取 [startAddr, startAddr+readBytes) 的「資料區」，
+// 並額外讀取 flash 尾端 4-byte checksum 做驗證。
+// outBuf 只會包含資料本體（不含 checksum）。
 static bool ReadFlashViaFt4222(std::vector<uint8_t>& outBuf,
                                std::size_t readBytes,
                                uint32_t startAddr,
                                uint32_t& outChecksum) {
     FT_HANDLE ftHandle = nullptr;
-    uint16 szTransferred = 0;
+    uint32 szTransferred = 0;          // MultiReadWrite 用 uint32
     FT4222_STATUS status;
 
     if (readBytes == 0 || startAddr + readBytes > FLASH_SIZE) {
@@ -207,43 +212,62 @@ static bool ReadFlashViaFt4222(std::vector<uint8_t>& outBuf,
         return false;
     }
 
-    status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_2,
+    // 1. 初始化 QSPI (對齊 SPI_read.c: SPI_IO_QUAD, CLK_DIV_4)
+    status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_QUAD, CLK_DIV_4,
                                    CLK_IDLE_LOW, CLK_LEADING, 0x01);
     if (status != FT4222_OK) {
         std::cerr << "[ERROR] SPI init failed, status=" << status << "\n";
         FT_Close(ftHandle);
         return false;
     }
+    FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_LOW);
 
-    std::cout << "--- Reading Flash via Standard Single SPI (CMD 0x03, 3-byte Addr) ---\n";
+    std::cout << "--- Reading Flash via QSPI 1-1-4 (CMD 0x6B, 3-byte Addr + 1 Dummy) ---\n";
     std::printf("Start addr : 0x%06X\n", startAddr);
-    std::printf("Read bytes : %zu\n", readBytes);
+    std::printf("Read bytes : %zu (data, checksum 另計)\n", readBytes);
     std::cout << "Chunk Size : " << CHUNK_SIZE << " bytes\n";
 
     outBuf.resize(readBytes);
     outChecksum = 0;
+    uint32_t checksumRD = 0;           // flash 尾端存的 checksum
 
     auto t0 = std::chrono::steady_clock::now();
     bool ok = true;
-    uint8_t addrBuf[4];
+    uint8_t write_buf[5];
 
-    for (std::size_t off = 0; off < readBytes; off += CHUNK_SIZE) {
-        std::size_t chunk = std::min<std::size_t>(CHUNK_SIZE, readBytes - off);
+    // 是否需要順便讀 flash 尾端的 4-byte checksum
+    //（只有從頭讀到資料區尾端時才驗證：startAddr==0 且 readBytes==FLASH_SIZE-4）
+    const bool verifyChecksum =
+        (startAddr == 0 && readBytes == (std::size_t)(FLASH_SIZE - CHECKSUM_BYTES));
+    // 總共要從 flash 讀的 bytes（含 checksum）
+    const std::size_t totalRead = verifyChecksum ? readBytes + CHECKSUM_BYTES
+                                                 : readBytes;
+
+    for (std::size_t off = 0; off < totalRead; off += CHUNK_SIZE) {
+        std::size_t chunk = std::min<std::size_t>(CHUNK_SIZE, totalRead - off);
         uint32_t addr = startAddr + static_cast<uint32_t>(off);
 
-        addrBuf[0] = CMD_READ_DATA;
-        addrBuf[1] = static_cast<uint8_t>((addr >> 16) & 0xFF);
-        addrBuf[2] = static_cast<uint8_t>((addr >> 8)  & 0xFF);
-        addrBuf[3] = static_cast<uint8_t>( addr        & 0xFF);
+        // 是否為最後一個 chunk（可能含 checksum）
+        const bool finalFlag = verifyChecksum && (off + chunk >= totalRead);
 
-        status = FT4222_SPIMaster_SingleWrite(ftHandle, addrBuf, 4,
-                                              &szTransferred, FALSE);
-        if (status == FT4222_OK) {
-            status = FT4222_SPIMaster_SingleRead(ftHandle,
-                                                 outBuf.data() + off,
-                                                 static_cast<uint16>(chunk),
-                                                 &szTransferred, TRUE);
-        }
+        write_buf[0] = CMD_QUAD_READ_6B;
+        write_buf[1] = static_cast<uint8_t>((addr >> 16) & 0xFF);
+        write_buf[2] = static_cast<uint8_t>((addr >> 8)  & 0xFF);
+        write_buf[3] = static_cast<uint8_t>( addr        & 0xFF);
+        write_buf[4] = 0x00;   // Dummy Byte
+
+        // 暫存 buffer：最後一個 chunk 可能包含 checksum，不能直接寫進 outBuf
+        static std::vector<uint8_t> tmp;
+        tmp.resize(chunk);
+
+        status = FT4222_SPIMaster_MultiReadWrite(
+            ftHandle,
+            tmp.data(),                     // readBuffer
+            write_buf,                      // writeBuffer
+            5,                              // singleWriteLen: cmd+addr+dummy
+            0,                              // multiWriteLen
+            static_cast<uint16>(chunk),     // multiReadLen
+            &szTransferred);
 
         if (status != FT4222_OK) {
             std::cerr << "\n[ERROR] Read failed at 0x"
@@ -252,11 +276,22 @@ static bool ReadFlashViaFt4222(std::vector<uint8_t>& outBuf,
             ok = false; break;
         }
 
-        for (uint16 i = 0; i < szTransferred; ++i)
-            outChecksum += outBuf[off + i];
+        // --- 資料 / checksum 拆分與累加 (對齊 SPI_read.c) ---
+        for (uint32 i = 0; i < szTransferred; ++i) {
+            const std::size_t globalPos = off + i;
+            if (globalPos < readBytes) {
+                // 資料本體
+                outBuf[globalPos] = tmp[i];
+                outChecksum += tmp[i];
+            } else if (finalFlag) {
+                // 尾端 4 bytes: flash 內存的 checksum (big-endian)
+                const std::size_t ckIdx = globalPos - readBytes;   // 0..3
+                checksumRD |= static_cast<uint32_t>(tmp[i]) << (8 * (3 - ckIdx));
+            }
+        }
 
         if ((off & 0x7FFFF) == 0) {
-            float progress = static_cast<float>(off) / readBytes * 100.0f;
+            float progress = static_cast<float>(off) / totalRead * 100.0f;
             std::printf("\rReading: %.1f%% [Addr: 0x%06X]", progress, addr);
             std::fflush(stdout);
         }
@@ -272,6 +307,15 @@ static bool ReadFlashViaFt4222(std::vector<uint8_t>& outBuf,
         std::printf("Total time : %.3f sec\n", sec);
         std::printf("Avg speed  : %.2f KB/s\n", (readBytes / 1024.0) / sec);
         std::printf("Checksum   : 0x%08X\n", outChecksum);
+        if (verifyChecksum) {
+            std::printf("Checksum_RD: 0x%08X\n", checksumRD);
+            if (outChecksum != checksumRD) {
+                std::cerr << "[WARN] Checksum mismatch! 資料可能有誤。\n";
+                // 如要嚴格處理可改成 ok = false;
+            } else {
+                std::cout << "Checksum   : OK (match)\n";
+            }
+        }
     }
     std::cout << "-------------------------\n";
 
@@ -1003,9 +1047,10 @@ int main(int argc, char* argv[])
             return 30;
         #else
             uint32_t checksum = 0;
-            if (!ReadFlashViaFt4222(raw,
-                                    static_cast<std::size_t>(FLASH_SIZE) - flashOffset,
-                                    flashOffset, checksum))
+            // 資料區 = FLASH_SIZE - 4 (尾端 4 bytes 為 checksum)
+            std::size_t dataBytes = static_cast<std::size_t>(FLASH_SIZE)
+                                    - CHECKSUM_BYTES - flashOffset;
+            if (!ReadFlashViaFt4222(raw, dataBytes, flashOffset, checksum))
                 return 31;
             if (!saveBinPath.empty()) {
                 std::ofstream ofs(saveBinPath, std::ios::binary | std::ios::trunc);
@@ -1017,7 +1062,6 @@ int main(int argc, char* argv[])
                     std::cout << "Raw bin saved: " << saveBinPath.string() << "\n";
                 }
             }
-            baseName = "flash_dump";
         #endif
         } else {
             if (!fs::exists(binPath)) {

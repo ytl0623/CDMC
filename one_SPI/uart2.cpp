@@ -24,7 +24,7 @@ hexdump -C test.bin
 #include <termios.h>
 #include <sys/time.h>
 
-static const long     FILE_BYTES  = 3096072L;          // 3096072L 4621932L
+static const long     FILE_BYTES  = 4621932L;          // 3096072L 4621932L
 static const char*    OUT_FILE    = "test.bin";        // "ClusteringResult_ALL.bin"             "test.bin"
 static const speed_t  BAUD_SPEED  = B3000000;
 static const int      ROUNDS      = 1;
