@@ -249,6 +249,15 @@ int main() {
     int fd = open_serial();
     if (fd < 0) return 1;
 
+    // ★ 啟動時自動執行 I2C 面板初始化 ★
+    {
+        int rc = run_cmd("STARTUP_I2C_INIT", "./I2C_2");
+        if (rc != 0)
+            fprintf(stderr, "[WARN] 啟動 I2C 初始化失敗 (code=%d)，繼續啟動\n", rc);
+        else
+            fprintf(stderr, "[OK  ] 啟動 I2C 初始化完成\n");
+    }
+
     // 啟動時先讀一次 SPI Flash
     {
         int rc = run_cmd("STARTUP_SPI_READ", "./SPIread");
@@ -257,7 +266,7 @@ int main() {
         else
             fprintf(stderr, "[OK  ] 啟動讀取 SPIread 完成\n");
     }
-    
+
     fprintf(stderr, "[OK] Listening...\n");
 
     // ★ 累積三通道灰階的狀態 (預設 0 = 該通道黑) ★
@@ -298,8 +307,16 @@ int main() {
                 reboot(RB_AUTOBOOT);
                 return 0;                         // 不會到這
             #else
-                delay_before_ack(); 
-                send_ack(fd, frame);              // 軟重置：daemon 保持運作
+            {
+                int rc = run_cmd("RESET_I2C_INIT", "./I2C_2");
+                if (rc != 0)
+                    fprintf(stderr, "[WARN] Reset I2C 初始化失敗 (code=%d)\n", rc);
+                else
+                    fprintf(stderr, "[OK  ] Reset I2C 初始化完成\n");
+
+                delay_before_ack();
+                send_result(fd, frame, rc == 0);   // I2C 失敗回 FF，PC 端可察覺
+            }
             #endif
                 break;
 

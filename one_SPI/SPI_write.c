@@ -1,3 +1,7 @@
+
+
+
+
 /*
 gcc -o SPIwrite SPI_write.c \
     -L. \
@@ -5,8 +9,8 @@ gcc -o SPIwrite SPI_write.c \
     -lpthread -lrt -ldl \
     -Wl,-rpath,.
 
-用法:
-    sudo ./SPIwrite test.bin
+sudo ./SPIwrite test.bin
+
 */
 
 #include <stdio.h>
@@ -27,7 +31,7 @@ gcc -o SPIwrite SPI_write.c \
 
 #define PAGE_SIZE          256
 #define FLASH_TOTAL_BYTES  (8 * 1024 * 1024)  // 晶片容量 (8MB)，checksum / 驗證以此為範圍，依實際 Flash 調整
-#define ERASED_BYTE        0xFF               // Flash 抹除後的狀態
+#define ERASED_BYTE        0x00               // Flash 抹除後的狀態
 
 // 取得當前時間（秒）
 double get_time_sec() {
@@ -122,7 +126,7 @@ int main(int argc, char *argv[]) {
         free(file_data);
         return 1;
     }
-    FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_2, CLK_IDLE_LOW, CLK_LEADING, 0x01);
+    FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_4, CLK_IDLE_LOW, CLK_LEADING, 0x01);
 
     // --- 3. 讀取 Flash ID ---
     uint8_t id_cmd = CMD_READ_ID;
@@ -153,6 +157,7 @@ int main(int argc, char *argv[]) {
     printf("正在燒錄資料...\n");
     start_t = get_time_sec();
 
+ 
     for (uint32_t p = 0; p < total_pages; p++) {
         uint8_t tx_buf[4 + PAGE_SIZE];
         uint32_t addr = p * PAGE_SIZE;
@@ -167,35 +172,58 @@ int main(int argc, char *argv[]) {
         for (int i = 0; i < PAGE_SIZE; i++) {
             uint8_t data = file_data[addr + i];
             tx_buf[4 + i] = data;
-            write_checksum += data;   // 累加實際燒錄區 (含尾段補齊的 0xFF)
+            write_checksum += data;   // 累加實際燒錄區 (含尾段補齊的 0xFF)            
+///////////////////////////////////////////////////////////////////////////////   
+//修改區
+            if((addr + i) == (file_size ) ) //  file_size == 4621932
+            {
+              data = (uint8_t)((write_checksum >> 24) & 0xFF);    
+              tx_buf[4 + i] = data;      
+            }
+            
+            if((addr + i) == (file_size + 1) )
+            {
+              data = (uint8_t)((write_checksum >> 16) & 0xFF);    
+              tx_buf[4 + i] = data;      
+            }
+            
+            if((addr + i) == (file_size + 2) )
+            {
+              data = (uint8_t)((write_checksum >> 8) & 0xFF);    
+              tx_buf[4 + i] = data;      
+            }
+            
+            if((addr + i) == (file_size + 3) )
+            {
+              data = (uint8_t)((write_checksum) & 0xFF);    
+              tx_buf[4 + i] = data;      
+            }
+//////////////////////////////////////////////////////////////////////////////                                  
         }
 
         FT4222_SPIMaster_SingleWrite(ftHandle, tx_buf, 4 + PAGE_SIZE, &sz, TRUE);
         wait_flash_ready(ftHandle);
+        
 
         if (p % 256 == 0 || p == total_pages - 1) {
             printf("燒錄進度: %d%% \r", (int)((p + 1) * 100 / total_pages));
             fflush(stdout);
         }
     }
-
-    // 補上「檔案範圍以外」抹除區的 0xFF 貢獻，使 checksum 涵蓋整顆 8MB
-    // (這段抹除後即為 0xFF，不需實際寫入，直接以算術方式加總)
-    write_checksum += (uint32_t)ERASED_BYTE * (uint32_t)(FLASH_TOTAL_BYTES - total_bytes);
-
+	
     end_t = get_time_sec();
     write_time = end_t - start_t;
     printf("\n燒錄完成。耗時: %.2f 秒, 速度: %.2f KB/s\n",
            write_time, (total_bytes / 1024.0) / write_time);
 
-    // --- 6. 讀取與驗證 (讀滿整顆 8MB) ---
+
     printf("正在讀取並驗證資料 (整顆 %d bytes)...\n", FLASH_TOTAL_BYTES);
     int total_match = 1;
     uint32_t first_mismatch = 0xFFFFFFFF;
     uint32_t flash_pages = (uint32_t)FLASH_TOTAL_BYTES / (uint32_t)PAGE_SIZE;
     start_t = get_time_sec();
 
-    for (uint32_t p = 0; p < flash_pages; p++) {
+    for (uint32_t p = 0; p < total_pages; p++) {    //flash_pages /////////////////////////////////
         uint32_t addr = p * PAGE_SIZE;
         uint8_t read_cmd[4] = {
             CMD_READ_DATA,
@@ -209,17 +237,20 @@ int main(int argc, char *argv[]) {
         FT4222_SPIMaster_SingleRead(ftHandle, rx_buf, PAGE_SIZE, &sz, TRUE);
 
         for (int i = 0; i < PAGE_SIZE; i++) {
-            read_checksum += rx_buf[i];
 
-            // 檔案範圍內比對檔案內容，範圍外應為抹除值 0xFF
             uint32_t cur = addr + i;
-            uint8_t expected = (cur < total_bytes) ? file_data[cur] : ERASED_BYTE;
-
-            if (rx_buf[i] != expected) {
-                total_match = 0;
-                if (first_mismatch == 0xFFFFFFFF)
-                    first_mismatch = cur;
+                          
+            if(cur < file_size )//  file_size == 4621932
+            { 
+              read_checksum += rx_buf[i]; 
+              
+              if (rx_buf[i] != file_data[cur]) {
+                  total_match = 0;
+                  if (first_mismatch == 0xFFFFFFFF)
+                      first_mismatch = cur;
+              }          
             }
+                      
         }
 
         if (p % 256 == 0 || p == flash_pages - 1) {
