@@ -98,4 +98,4 @@ echo "is-active  : $(systemctl is-active  ${SERVICE_NAME} 2>/dev/null)"
 echo
 systemctl status "${SERVICE_NAME}" --no-pager -l | head -n 12
 echo
-journalctl -u "${SERVICE_NAME}" -f
+#journalctl -u "${SERVICE_NAME}" -f
