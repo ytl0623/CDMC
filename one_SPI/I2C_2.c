@@ -97,8 +97,18 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
 {
     int failCount = 0;
 
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x42) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA0, 0x13) != 0); //dswap
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA1, 0x00) != 0); //  
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA2, 0x00) != 0); //                    
+      
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA3, 0x22) != 0); // 8-bit/10-bit
+        
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA4, 0x00) != 0); // SEL_BIST/ENG_BIST
+    
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x00) != 0);
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x29, 0x01) != 0); // Enter display off
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x28, 0x00) != 0); // Enter display off!!
+
 
     // IC WRITE
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x9B) != 0);
@@ -440,6 +450,26 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x83, 0xDA) != 0); // VSTE1 repeat
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x8B, 0x80) != 0); // VSTE1 mode
 
+
+    
+    
+
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x00) != 0);
+    failCount += (WriteI2CReg2(ftHandle, slaveAddr, 0x51, 0x0F, 0xFF) != 0); // 2-byte 寫入
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x29, 0x00) != 0); // Enter display on
+    
+
+
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x97) != 0); // PATTERN GEN setting
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0); // Pattern gen Enable BIST/DP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x02) != 0); // Pattern select
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x4F) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x11) != 0);
+    
+    //vgmp vgsp
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x53) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x50, 0x00) != 0); // VGSP1/2
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x51, 0x00) != 0); // VGSP1
@@ -453,28 +483,66 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x5A, 0x00) != 0); // VGSP7/8
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x5B, 0x00) != 0); // VGSP7
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x5C, 0x00) != 0); // VGSP8
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x5D, 0x00) != 0); // VGSP9/10
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x5D, 0X00) != 0); // VGSP9/10
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x5E, 0x00) != 0); // VGSP9
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x5F, 0x00) != 0); // VGSP10
-
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x00) != 0);
-    failCount += (WriteI2CReg2(ftHandle, slaveAddr, 0x51, 0x0F, 0xFF) != 0); // 2-byte 寫入
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x60, 0x00) != 0); // 
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x61, 0x00) != 0); // 
     
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x29, 0x00) != 0); // Enter display on
     
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x42) != 0);
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA3, 0x22) != 0); // 8-bit/10-bit
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x53) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x20, 0x88) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x21, 0xFF) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x22, 0x0F) != 0); // VGMP
     
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA4, 0x00) != 0); // SEL_BIST/ENG_BIST
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x23, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x24, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x25, 0x0F) != 0); // VGMP
     
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x97) != 0); // PATTERN GEN setting
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0); // Pattern gen Enable BIST/DP
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x00) != 0); // Pattern select
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x26, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x27, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x28, 0x0F) != 0); // VGMP
     
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x4F) != 0);
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x11) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x29, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x2A, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x2B, 0x0F) != 0); // VGMP
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x2D, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x2F, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x30, 0x0F) != 0); // VGMP
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x40, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x41, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x42, 0x0F) != 0); // VGMP
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x43, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x44, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x45, 0x0F) != 0); // VGMP 
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x46, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x47, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x48, 0x0F) != 0); // VGMP
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x49, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4A, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4B, 0x0F) != 0); // VGMP
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4C, 0x00) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4D, 0x0F) != 0); // VGMP
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4E, 0x0F) != 0); // VGMP
+    
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x50) != 0);
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x00) != 0);  
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x02, 0x00) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x03, 0x00) != 0);  
+ 
+     failCount += (WriteI2CReg(ftHandle, slaveAddr,0x04, 0x00) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x05, 0x00) != 0);  
+    
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x95, 0x0f) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x96, 0xFF) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x97, 0x0F) != 0);
