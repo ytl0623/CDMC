@@ -98,7 +98,7 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     int failCount = 0;
 
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x42) != 0);
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA0, 0x13) != 0); //dswap
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA0, 0x03) != 0); //dswap
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA1, 0x00) != 0); //  
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xA2, 0x00) != 0); //                    
       
@@ -218,7 +218,7 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
 
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x61) != 0);
 
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0); // VSR_R1=Tiling5
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x11) != 0); // VSR_R1=Tiling5
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x00) != 0); // VSR_R2=Tiling4
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x02, 0x00) != 0); // VSR_R3=Tiling3
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x03, 0x00) != 0); // VSR_R2=Tiling2
@@ -240,7 +240,7 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x13, 0x00) != 0); // VSR_R20=VGH
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x14, 0x00) != 0); // VSR_R21=VGH
 
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x15, 0x00) != 0); // VSR_L1=Tiling5
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x15, 0x11) != 0); // VSR_L1=Tiling5
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x16, 0x00) != 0); // VSR_L2=Tiling4
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x17, 0x00) != 0); // VSR_L3=Tiling3
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x18, 0x00) != 0); // VSR_L4=Tiling2
@@ -255,8 +255,8 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x21, 0x0A) != 0); // VSR_L13=PWCK2
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x22, 0x0B) != 0); // VSR_L14=PWCK3
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x23, 0x0C) != 0); // VSR_L15=PWCK4
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x24, 0x14) != 0); // VSR_L16=CLKB
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x25, 0x13) != 0); // VSR_L17=CLKA
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x24, 0x0E) != 0); // VSR_L16=CLKB
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x25, 0x0D) != 0); // VSR_L17=CLKA
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x26, 0x23) != 0); // VSR_L18=EM_STV
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x27, 0x2F) != 0); // VSR_L19=Mux3
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x28, 0x2E) != 0); // VSR_L20=Mux2
@@ -454,18 +454,15 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     
     
 
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x00) != 0);
-    failCount += (WriteI2CReg2(ftHandle, slaveAddr, 0x51, 0x0F, 0xFF) != 0); // 2-byte 寫入
-    
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x29, 0x00) != 0); // Enter display on
-    
+
+
 
 
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x97) != 0); // PATTERN GEN setting
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0); // Pattern gen Enable BIST/DP
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x02) != 0); // Pattern select
-    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x00) != 0); // Pattern select
+ 
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x4F) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x11) != 0);
     
@@ -531,16 +528,18 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4D, 0x0F) != 0); // VGMP
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4E, 0x0F) != 0); // VGMP
     
+   
+    
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x50) != 0);
     
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x01) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x00) != 0);  
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x02, 0x00) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x03, 0x00) != 0);  
  
-     failCount += (WriteI2CReg(ftHandle, slaveAddr,0x04, 0x00) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x04, 0x00) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x05, 0x00) != 0);  
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x95, 0x0f) != 0);
@@ -549,6 +548,12 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x98, 0xFF) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x99, 0x0F) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x9A, 0xFF) != 0);
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x00) != 0);
+    failCount += (WriteI2CReg2(ftHandle, slaveAddr, 0x51, 0x0F, 0xFF) != 0); // 2-byte 寫入
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x29, 0x00) != 0); // Enter display on
+    
 
     return failCount;
 }
