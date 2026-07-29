@@ -15,6 +15,17 @@
 #include <sys/reboot.h>
 #include <signal.h>
 
+#include <sys/ioctl.h>
+#include <linux/kd.h>
+
+static void set_console_graphics() {
+    int fd = open("/dev/tty0", O_RDWR);
+    if (fd < 0) { fprintf(stderr, "[WARN] cannot open /dev/tty0\n"); return; }
+    ioctl(fd, KDSETMODE, KD_GRAPHICS);
+    close(fd);
+    fprintf(stderr, "[OK  ] console -> KD_GRAPHICS\n");
+}
+
 // ─── 設定 ─────────────────────────────────────────
 static const char*   PORT      = "/dev/ttyUSB0";
 static const speed_t BAUD      = B3000000;            // 與 uart2.cpp 一致
@@ -214,14 +225,12 @@ static int run_show_ori(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     char cmd[384];
 #if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp test.bin %s --fb --ori "
-        "-r %d -g %d -b %d --fbdev %s --vt",
-        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
+    "./cdmc_bin_to_bmp test.bin --fb --ori -r %d -g %d -b %d --fbdev %s --vt",
+    (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #else
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp test.bin %s --fb --ori "
-        "-r %d -g %d -b %d --fbdev %s",
-        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
+    "./cdmc_bin_to_bmp test.bin --fb --ori -r %d -g %d -b %d --fbdev %s --vt",
+    (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #endif
 
     int rc = run_cmd("RENDER+SHOW(ORI)", cmd);

@@ -1,5 +1,5 @@
 // cdmc_csv_to_bmp.cpp
-//
+// 點圖片/影像/開機自動執行?
 //
 //   g++ -O3 -std=c++17 -fopenmp cdmc_csv_to_bmp.cpp -o cdmc_csv_to_bmp
 //
@@ -32,6 +32,11 @@
 #include <omp.h>
 #endif
 #include <cerrno>
+#include <sstream>
+#include <cctype>
+#include <sys/ioctl.h>
+#include <linux/fb.h>
+#include <linux/kd.h>
 
 namespace fs = std::filesystem;
 
@@ -437,6 +442,89 @@ static bool ReadBMP(const fs::path& path, InImage& img) {
     return true;
 }
 
+// ===================== Framebuffer =====================
+struct Framebuffer {
+    int fd = -1;
+    uint8_t* mem = nullptr;
+    size_t   memlen = 0;
+    fb_var_screeninfo var{};
+    fb_fix_screeninfo fix{};
+    int sw = 0, sh = 0, bpp = 0;
+    uint32_t stride = 0;
+
+    bool Open(const char* dev) {
+        fd = ::open(dev, O_RDWR);
+        if (fd < 0) {
+            std::cerr << "[ERROR] open " << dev << ": " << std::strerror(errno) << "\n";
+            return false;
+        }
+        if (ioctl(fd, FBIOGET_VSCREENINFO, &var) < 0 ||
+            ioctl(fd, FBIOGET_FSCREENINFO, &fix) < 0) {
+            std::cerr << "[ERROR] FBIOGET_*SCREENINFO failed\n";
+            ::close(fd); fd = -1; return false;
+        }
+        sw = var.xres; sh = var.yres;
+        bpp = var.bits_per_pixel / 8;
+        stride = fix.line_length;
+        memlen = static_cast<size_t>(stride) * var.yres_virtual;
+        mem = static_cast<uint8_t*>(
+            mmap(nullptr, memlen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        if (mem == MAP_FAILED) {
+            std::cerr << "[ERROR] mmap framebuffer failed\n";
+            mem = nullptr; ::close(fd); fd = -1; return false;
+        }
+        std::printf("[FB] %dx%d  %dbpp  stride=%u  R[%u:%u] G[%u:%u] B[%u:%u]\n",
+                    sw, sh, var.bits_per_pixel, stride,
+                    var.red.offset, var.red.length,
+                    var.green.offset, var.green.length,
+                    var.blue.offset, var.blue.length);
+        if (var.red.length < 8 || var.green.length < 8 || var.blue.length < 8)
+            std::cerr << "[WARN] 每通道不足 8 bit,補償的細微差異會在此被截掉\n";
+        return true;
+    }
+
+    inline uint32_t Pack(uint8_t r, uint8_t g, uint8_t b) const {
+        const uint32_t R = (var.red.length   >= 8) ? r : (r >> (8 - var.red.length));
+        const uint32_t G = (var.green.length >= 8) ? g : (g >> (8 - var.green.length));
+        const uint32_t B = (var.blue.length  >= 8) ? b : (b >> (8 - var.blue.length));
+        return (R << var.red.offset) | (G << var.green.offset) | (B << var.blue.offset);
+    }
+
+    // BGR top-down buffer -> 螢幕置中
+    void Blit(const std::vector<uint8_t>& bgr, int w, int h) {
+        const int offX = (sw > w) ? (sw - w) / 2 : 0;
+        const int offY = (sh > h) ? (sh - h) / 2 : 0;
+        const int cw = std::min(w, sw - offX);
+        const int ch = std::min(h, sh - offY);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+        for (int y = 0; y < ch; ++y) {
+            const uint8_t* s = bgr.data() + static_cast<size_t>(y) * w * 3;
+            uint8_t* d = mem + static_cast<size_t>(offY + y) * stride
+                             + static_cast<size_t>(offX) * bpp;
+            for (int x = 0; x < cw; ++x, s += 3, d += bpp) {
+                const uint32_t px = Pack(s[2], s[1], s[0]);
+                if      (bpp == 4) *reinterpret_cast<uint32_t*>(d) = px;
+                else if (bpp == 2) *reinterpret_cast<uint16_t*>(d) = static_cast<uint16_t>(px);
+                else if (bpp == 3) { d[0]=(uint8_t)px; d[1]=(uint8_t)(px>>8); d[2]=(uint8_t)(px>>16); }
+                else               *d = static_cast<uint8_t>(px);
+            }
+        }
+    }
+
+    void Clear(uint32_t packed = 0) {
+        if (!mem) return;
+        if (bpp == 4) { auto* p = reinterpret_cast<uint32_t*>(mem);
+                        std::fill(p, p + memlen / 4, packed); }
+        else std::memset(mem, 0, memlen);
+    }
+    void Close() {
+        if (mem) { munmap(mem, memlen); mem = nullptr; }
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+};
+
 // ===================== 渲染 =====================
 struct RenderStat { size_t over = 0, under = 0; };
 
@@ -615,6 +703,12 @@ static void Usage(const char* exe) {
         "  --out <bmp>       輸出路徑 (預設 comp_out.bmp)\n"
         "  --gamma G         線性光合成用的 gamma (預設 2.2)\n"
         "  --test-uniform R G B   以純色當輸入,做自我驗證\n"
+        "\nFramebuffer 直顯:\n"
+        "  --fb              渲染後直接寫入 framebuffer\n"
+        "  --serve           常駐: 資料只讀一次, stdin 每行即時顯示\n"
+        "  --fbdev <path>    預設 /dev/fb0\n"
+        "  --vt              顯示前把 console 切到圖形模式\n"
+        "  --also-bmp        --fb 時順便存檔\n"
         "\nDiagnostics:\n"
         "  --stats           印每張平面的 min/max/mean/zero%/>255\n"
         "  --probe R C       印該 pixel 的 63 個值,配合 --gray 顯示內插結果\n"
@@ -635,6 +729,8 @@ int main(int argc, char* argv[]) {
     ClampWhen cwhen = ClampWhen::Out;
     fs::path inBmp, outBmp;
     int uniR = -1, uniG = -1, uniB = -1;
+    bool fbMode = false, serveMode = false, alsoBmp = false, vtGraphics = false;
+    std::string fbDev = "/dev/fb0";
     std::vector<std::string> positional;
 
     auto need = [&](int& i, const char* n) -> const char* {
@@ -678,6 +774,11 @@ int main(int argc, char* argv[]) {
             else if (c == "all" || c == "ALL") renderR = renderG = renderB = true;
             else { std::cerr << "[ERROR] --color must be R|G|B|all\n"; return 1; }
         }
+        else if (a == "--fb")       fbMode = true;
+        else if (a == "--serve")  { serveMode = true; fbMode = true; }
+        else if (a == "--also-bmp") alsoBmp = true;
+        else if (a == "--vt")       vtGraphics = true;
+        else if (a == "--fbdev")    fbDev = need(i, "--fbdev");
         else if (a == "--in")    inBmp  = need(i, "--in");
         else if (a == "--out")   outBmp = need(i, "--out");
         else if (a == "--gamma") GAMMA  = static_cast<float>(std::atof(need(i, "--gamma")));
@@ -714,6 +815,122 @@ int main(int argc, char* argv[]) {
     if (!makePack.empty()) return SavePack(makePack, M, clampedAtLoad) ? 0 : 12;
     if (doStats)  { PrintStats(M, stats.empty() ? nullptr : &stats); return 0; }
     if (probeRow >= 0) { Probe(M, probeRow, probeCol, singleGray, rmode); return 0; }
+
+    // ============ Framebuffer 直顯 ============
+    if (fbMode) {
+        InitBlendLut();
+        GammaLut gl; gl.Init(GAMMA);
+
+        Framebuffer fb;
+        if (!fb.Open(fbDev.c_str())) return 40;
+
+        int ttyfd = -1;
+        if (vtGraphics) {
+            ttyfd = ::open("/dev/tty0", O_RDWR);
+            if (ttyfd >= 0) ioctl(ttyfd, KDSETMODE, KD_GRAPHICS);
+            else std::cerr << "[WARN] --vt: cannot open /dev/tty0\n";
+        }
+        fb.Clear(0);
+
+        std::vector<uint8_t> buf;
+        InImage in;
+
+        // kind: 'C'=單色補償圖  'U'=純色目標  'I'=影像檔
+        auto build = [&](char kind, int src, int gray,
+                         int r, int g, int b, const fs::path& img) -> bool {
+            if (kind == 'C') { RenderToBGR(M, gray, src, rmode, buf); return true; }
+            if (kind == 'I') { if (!ReadBMP(img, in)) return false; }
+            else             { MakeUniform(M.cols, M.rows, r, g, b, in); }
+            if (in.w != M.cols || in.h != M.rows) {
+                std::cerr << "[ERROR] 尺寸不符:" << in.w << "x" << in.h
+                          << " vs " << M.cols << "x" << M.rows << "\n";
+                return false;
+            }
+            ApplyImage(M, in, gl, rmode, buf);
+            return true;
+        };
+
+        if (serveMode) {
+            std::cerr << "[SERVE] R|G|B <gray> / W <gray> / C <r> <g> <b> / I <bmp> / q\n";
+            std::cout << "READY" << std::endl;
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                std::istringstream iss(line);
+                std::string tok;
+                if (!(iss >> tok)) continue;
+                if (tok == "q" || tok == "quit" || tok == "exit") break;
+                const char c = static_cast<char>(std::toupper((unsigned char)tok[0]));
+
+                const auto t0 = std::chrono::steady_clock::now();
+                bool ok = false;
+
+                if (c == 'R' || c == 'G' || c == 'B') {
+                    int v = 0;
+                    if (!(iss >> v) || v < 1 || v > 255) { std::cout << "ERR arg" << std::endl; continue; }
+                    ok = build('C', (c == 'R') ? 0 : (c == 'G') ? 1 : 2, v, 0, 0, 0, {});
+                } else if (c == 'W') {
+                    int v = 0;
+                    if (!(iss >> v) || v < 0 || v > 255) { std::cout << "ERR arg" << std::endl; continue; }
+                    ok = build('U', 0, 0, v, v, v, {});
+                } else if (c == 'C') {
+                    int r = 0, g = 0, b = 0;
+                    if (!(iss >> r >> g >> b)) { std::cout << "ERR arg" << std::endl; continue; }
+                    if (r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255) {
+                        std::cout << "ERR range" << std::endl; continue; }
+                    ok = build('U', 0, 0, r, g, b, {});
+                } else if (c == 'I') {
+                    std::string path;
+                    if (!(iss >> path)) { std::cout << "ERR arg" << std::endl; continue; }
+                    ok = build('I', 0, 0, 0, 0, 0, path);
+                } else { std::cout << "ERR cmd" << std::endl; continue; }
+
+                if (!ok) { std::cout << "ERR build" << std::endl; continue; }
+                fb.Blit(buf, M.cols, M.rows);
+                const auto t1 = std::chrono::steady_clock::now();
+                std::cout << "OK " << line << " ("
+                          << std::chrono::duration<double, std::milli>(t1 - t0).count()
+                          << " ms)" << std::endl;
+            }
+            if (ttyfd >= 0) { ioctl(ttyfd, KDSETMODE, KD_TEXT); ::close(ttyfd); }
+        } else {
+            char kind; int src = 0, gv = 0;
+            char nm[64];
+            if (!inBmp.empty()) {
+                kind = 'I';
+                std::snprintf(nm, sizeof(nm), "fb_image.bmp");
+            } else if (uniR >= 0) {
+                kind = 'U';
+                std::snprintf(nm, sizeof(nm), "fb_%03d_%03d_%03d.bmp", uniR, uniG, uniB);
+            } else {
+                kind = 'C';
+                const int n = (renderR?1:0) + (renderG?1:0) + (renderB?1:0);
+                if (n != 1) std::cerr << "[WARN] --fb 請給單一 --color,改用 R\n";
+                else src = renderR ? 0 : (renderG ? 1 : 2);
+                gv = (singleGray > 0) ? singleGray : 128;
+                if (singleGray <= 0) std::cerr << "[WARN] 未指定 --gray,預設 128\n";
+                std::snprintf(nm, sizeof(nm), "%c%03d.bmp", CH_TAG[src], gv);
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!build(kind, src, gv, uniR, uniG, uniB, inBmp)) return 17;
+            fb.Blit(buf, M.cols, M.rows);
+            const auto t1 = std::chrono::steady_clock::now();
+            std::printf("[FB] shown in %.2f ms\n",
+                        std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+            if (alsoBmp) {
+                const fs::path op = outBmp.empty() ? (outFolder / nm) : outBmp;
+                std::error_code e2; fs::create_directories(op.parent_path(), e2);
+                if (WriteBMP24(op, M.cols, M.rows, buf))
+                    std::cout << "[FB] also wrote " << op.string() << "\n";
+            }
+            if (ttyfd >= 0) ::close(ttyfd);   // 單張刻意不還原 KD_TEXT,畫面留在螢幕上
+        }
+
+        fb.Close();
+        return 0;
+    }
+
     // ============ 逐像素補償 ============
     if (!inBmp.empty() || uniR >= 0) {
         InitBlendLut();
