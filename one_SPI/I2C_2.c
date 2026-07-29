@@ -461,13 +461,13 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
 
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x97) != 0); // PATTERN GEN setting
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0); // Pattern gen Enable BIST/DP
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x01) != 0); // Pattern select
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0); // Pattern gen Enable BIST=01/DP=00
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x1C) != 0); // Pattern select   BIST  Gray Level=1C
      
      
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x36, 0x00) != 0); //Gray Level
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x37, 0x00) != 0);  //Gray Level
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x38, 0x00) != 0); //Gray Level
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x36, 0xFF) != 0); //Gray Level
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x37, 0xFF) != 0);  //Gray Level
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x38, 0xFF) != 0); //Gray Level
  
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x4F) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x11) != 0);
@@ -560,19 +560,30 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr)
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4D, 0x0F) != 0); // VGMP
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x4E, 0x0F) != 0); // VGMP
     
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x53) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x3F) != 0); //GAM_node_num
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x01) != 0); 
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x18, 0xFF) != 0); //NODE24
    
     
     
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x50) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0xFE, 0x50) != 0); 
+    
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x00, 0x00) != 0);
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x00) != 0);  
-    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x01, 0x00) != 0);      
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x02, 0x00) != 0);
-    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x03, 0x00) != 0);  
- 
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x03, 0x00) != 0);   
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x04, 0x00) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x05, 0x00) != 0);  
+    
+    
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x8F, 0x0A) != 0);  //Node 23
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x90, 0x12) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x91, 0x0A) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x92, 0x22) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x93, 0x0C) != 0);
+    failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x94, 0x20) != 0);
     
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x95, 0x0f) != 0);
     failCount += (WriteI2CReg(ftHandle, slaveAddr, 0x96, 0xFF) != 0);

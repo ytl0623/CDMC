@@ -1,17 +1,14 @@
-// cdmc_csv2bmp.cpp
+// cdmc_csv_to_bmp.cpp
 //
-// 讀取 63 個 GL{level}{SRC}{DST}.csv (TAB 分隔, float32),
-// 依指定灰階做分段線性內插,輸出 24bpp BMP。
 //
-// 編譯 (Linux):
-//   g++ -O3 -std=c++17 -fopenmp cdmc_csv2bmp.cpp -o cdmc_csv2bmp
+//   g++ -O3 -std=c++17 -fopenmp cdmc_csv_to_bmp.cpp -o cdmc_csv_to_bmp
 //
 // 用法:
-//   ./cdmc_csv2bmp --csv-dir ./gl_csv --stats
-//   ./cdmc_csv2bmp --csv-dir ./gl_csv --probe 0 0 --gray 224
-//   ./cdmc_csv2bmp --csv-dir ./gl_csv --make-pack ./maps.pack
-//   ./cdmc_csv2bmp --pack ./maps.pack --color B --gray 192 ./out
-//   ./cdmc_csv2bmp --pack ./maps.pack --color all ./out
+//   ./cdmc_csv_to_bmp --csv-dir ../1036x660/GLcsv --stats
+//   ./cdmc_csv_to_bmp --csv-dir ../1036x660/GLcsv --probe 0 0 --gray 224
+//   ./cdmc_csv_to_bmp --csv-dir ../1036x660/GLcsv --make-pack ./maps.pack
+//   ./cdmc_csv_to_bmp --pack ./maps.pack --color B --gray 192 ../1036x660/BMPout
+//   ./cdmc_csv_to_bmp --pack ./maps.pack --color all ../1036x660/BMPout
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +31,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#include <cerrno>
 
 namespace fs = std::filesystem;
 
@@ -62,6 +60,35 @@ inline uint8_t Quant(float v, RoundMode rm) {
                                            : static_cast<int>(v + 0.5f);
     return static_cast<uint8_t>(i);
 }
+
+// ===================== Gamma (線性光合成) =====================
+static float GAMMA = 2.2f;          // --gamma 可覆寫,預設 2.2
+
+struct GammaLut {
+    static constexpr int   N    = 8192;
+    static constexpr float VMAX = 1024.0f;   // 涵蓋外插後的最大值 (實測上限 ~705)
+    std::vector<float> fwd;
+    float g = 2.2f, inv = 1.0f / 2.2f;
+
+    void Init(float gamma) {
+        g = gamma; inv = 1.0f / gamma;
+        fwd.resize(N + 1);
+        for (int i = 0; i <= N; ++i)
+            fwd[i] = std::pow((VMAX * i / N) / 255.0f, g);
+    }
+    // 驅動碼 -> 線性光
+    inline float Fwd(float v) const {
+        if (v <= 0.0f)   return 0.0f;
+        if (v >= VMAX)   return std::pow(v / 255.0f, g);
+        const float x = v * (N / VMAX);
+        const int   i = static_cast<int>(x);
+        return fwd[i] + (fwd[i + 1] - fwd[i]) * (x - i);
+    }
+    // 線性光 -> 驅動碼
+    inline float Inv(float L) const {
+        return (L <= 0.0f) ? 0.0f : 255.0f * std::pow(L, inv);
+    }
+};
 
 // ===================== CompMaps =====================
 struct CompMaps {
@@ -107,8 +134,16 @@ static Blend PickBlend(int gray) {
 }
 
 inline float Mix(const Val* A, const Val* B, size_t p, const Blend& bl) {
-    return bl.fromZero ? A[p] * bl.t
-                       : A[p] + (B[p] - A[p]) * bl.t;
+    if (bl.fromZero)  return A[p] * bl.t;
+    if (bl.t == 0.0f) return A[p];
+    if (bl.t == 1.0f) return B[p];
+    return A[p] + (B[p] - A[p]) * bl.t;
+}
+
+// 輸入 0..255 只有 256 種可能,Blend 先全部算好
+static Blend g_blend[256];
+static void InitBlendLut() {
+    for (int i = 0; i < 256; ++i) g_blend[i] = PickBlend(i);
 }
 
 // ===================== CSV 載入 =====================
@@ -331,6 +366,77 @@ static bool WriteBMP24(const fs::path& path, int width, int height,
     return static_cast<bool>(ofs);
 }
 
+// ===================== BMP 讀取 =====================
+#pragma pack(push, 1)
+struct DibCore {
+    int32_t  width, height;
+    uint16_t planes, bitCount;
+    uint32_t compression, sizeImage;
+    int32_t  xppm, yppm;
+    uint32_t clrUsed, clrImportant;
+};
+#pragma pack(pop)
+
+struct InImage {
+    int w = 0, h = 0;
+    std::vector<uint8_t> bgr;      // top-down, 3 bytes/pixel
+};
+
+static bool ReadBMP(const fs::path& path, InImage& img) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) { std::cerr << "[ERROR] cannot open " << path.string() << "\n"; return false; }
+
+    BMPFileHeader fh{};
+    ifs.read(reinterpret_cast<char*>(&fh), sizeof(fh));
+    if (!ifs || fh.bfType != 0x4D42) { std::cerr << "[ERROR] not a BMP file\n"; return false; }
+
+    uint32_t dibSize = 0;
+    ifs.read(reinterpret_cast<char*>(&dibSize), 4);
+    if (!ifs || dibSize < 40) { std::cerr << "[ERROR] unsupported DIB header (" << dibSize << ")\n"; return false; }
+
+    DibCore ih{};
+    ifs.read(reinterpret_cast<char*>(&ih), sizeof(ih));
+    if (!ifs) { std::cerr << "[ERROR] truncated DIB header\n"; return false; }
+
+    if (ih.bitCount != 24 && ih.bitCount != 32) {
+        std::cerr << "[ERROR] 只支援 24/32 bpp,此檔為 " << ih.bitCount << " bpp\n"; return false;
+    }
+    if (ih.compression != 0 && ih.compression != 3) {
+        std::cerr << "[ERROR] 不支援壓縮格式 (compression=" << ih.compression << ")\n"; return false;
+    }
+    if (ih.compression == 3)
+        std::cerr << "[WARN] BI_BITFIELDS,假設位序為 BGRA\n";
+
+    const bool topDown = (ih.height < 0);
+    img.w = ih.width;
+    img.h = topDown ? -ih.height : ih.height;
+    if (img.w <= 0 || img.h <= 0) { std::cerr << "[ERROR] bad dimensions\n"; return false; }
+
+    const int    bpp    = ih.bitCount / 8;
+    const size_t stride = ((static_cast<size_t>(img.w) * bpp + 3) / 4) * 4;
+
+    img.bgr.assign(static_cast<size_t>(img.w) * img.h * 3, 0);
+    std::vector<uint8_t> row(stride);
+
+    ifs.seekg(fh.bfOffBits, std::ios::beg);
+    if (!ifs) { std::cerr << "[ERROR] bad bfOffBits\n"; return false; }
+
+    for (int i = 0; i < img.h; ++i) {
+        if (!ifs.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(stride))) {
+            std::cerr << "[ERROR] 像素資料不足 (row " << i << ")\n"; return false;
+        }
+        const int y = topDown ? i : (img.h - 1 - i);
+        uint8_t* dst = img.bgr.data() + static_cast<size_t>(y) * img.w * 3;
+        const uint8_t* src = row.data();
+        for (int x = 0; x < img.w; ++x, dst += 3, src += bpp) {
+            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+        }
+    }
+    std::printf("[IN] %s  %dx%d  %ubpp  %s\n", path.filename().string().c_str(),
+                img.w, img.h, ih.bitCount, topDown ? "top-down" : "bottom-up");
+    return true;
+}
+
 // ===================== 渲染 =====================
 struct RenderStat { size_t over = 0, under = 0; };
 
@@ -363,6 +469,65 @@ static RenderStat RenderToBGR(const CompMaps& M, int gray, int src,
         }
     }
     return { over, under };
+}
+
+// ===================== 逐像素補償 =====================
+struct ApplyStat { size_t over = 0, hiIn = 0; };
+
+static ApplyStat ApplyImage(const CompMaps& M, const InImage& in,
+                            const GammaLut& gl, RoundMode rm,
+                            std::vector<uint8_t>& out) {
+    out.resize(M.npix * 3);
+    size_t over = 0, hiIn = 0;
+
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+:over,hiIn)
+#endif
+    for (int y = 0; y < M.rows; ++y) {
+        size_t p = static_cast<size_t>(y) * M.cols;
+        size_t o = p * 3;
+        for (int x = 0; x < M.cols; ++x, ++p, o += 3) {
+            const int tb = in.bgr[o + 0];
+            const int tg = in.bgr[o + 1];
+            const int tr = in.bgr[o + 2];
+            if (tr > 224 || tg > 224 || tb > 224) ++hiIn;
+
+            const Blend& bR = g_blend[tr];
+            const Blend& bG = g_blend[tg];
+            const Blend& bB = g_blend[tb];
+
+            float ov[3];
+            for (int d = 0; d < 3; ++d) {
+                const float vr = Mix(M.Plane(bR.a, 0, d), M.Plane(bR.b, 0, d), p, bR);
+                const float vg = Mix(M.Plane(bG.a, 1, d), M.Plane(bG.b, 1, d), p, bG);
+                const float vb = Mix(M.Plane(bB.a, 2, d), M.Plane(bB.b, 2, d), p, bB);
+
+                // 只有一個來源有貢獻時直接取值,避免 gamma 來回的浮點誤差
+                int nz = 0; float only = 0.0f;
+                if (vr > 0.0f) { ++nz; only = vr; }
+                if (vg > 0.0f) { ++nz; only = vg; }
+                if (vb > 0.0f) { ++nz; only = vb; }
+                ov[d] = (nz <= 1) ? only
+                                  : gl.Inv(gl.Fwd(vr) + gl.Fwd(vg) + gl.Fwd(vb));
+            }
+            if (ov[0] > 255.0f || ov[1] > 255.0f || ov[2] > 255.0f) ++over;
+            out[o + 0] = Quant(ov[2], rm);   // BGR
+            out[o + 1] = Quant(ov[1], rm);
+            out[o + 2] = Quant(ov[0], rm);
+        }
+    }
+    return { over, hiIn };
+}
+
+// 產生純色輸入,用來做自我驗證
+static void MakeUniform(int w, int h, int r, int g, int b, InImage& img) {
+    img.w = w; img.h = h;
+    img.bgr.assign(static_cast<size_t>(w) * h * 3, 0);
+    for (size_t i = 0; i + 2 < img.bgr.size(); i += 3) {
+        img.bgr[i + 0] = static_cast<uint8_t>(b);
+        img.bgr[i + 1] = static_cast<uint8_t>(g);
+        img.bgr[i + 2] = static_cast<uint8_t>(r);
+    }
 }
 
 // ===================== 診斷 =====================
@@ -432,7 +597,7 @@ static void Probe(const CompMaps& M, int row, int col, int gray, RoundMode rm) {
 
 // ===================== Usage =====================
 static void Usage(const char* exe) {
-    std::cerr 
+    std::cerr <<
         "Usage: " << exe << " (--csv-dir <dir> | --pack <file>) [options] [outFolder]\n"
         "\nSource:\n"
         "  --csv-dir <dir>   讀 63 個 GL<lvl><SRC><DST>.csv (TAB 分隔, level 三位補零)\n"
@@ -445,6 +610,11 @@ static void Usage(const char* exe) {
         "  --gray N          1..255;省略則掃全部 7 個 GL\n"
         "  --round trunc|nearest   預設 trunc (與上游 BMP 一致)\n"
         "  --clamp out|load        預設 out (只在寫 8-bit 時截)\n"
+        "\nApply (逐像素補償):\n"
+        "  --in <bmp>        輸入目標影像 (必須 1036x660, 24/32bpp)\n"
+        "  --out <bmp>       輸出路徑 (預設 comp_out.bmp)\n"
+        "  --gamma G         線性光合成用的 gamma (預設 2.2)\n"
+        "  --test-uniform R G B   以純色當輸入,做自我驗證\n"
         "\nDiagnostics:\n"
         "  --stats           印每張平面的 min/max/mean/zero%/>255\n"
         "  --probe R C       印該 pixel 的 63 個值,配合 --gray 顯示內插結果\n"
@@ -463,6 +633,8 @@ int main(int argc, char* argv[]) {
     int  probeRow = -1, probeCol = -1;
     RoundMode rmode = RoundMode::Trunc;
     ClampWhen cwhen = ClampWhen::Out;
+    fs::path inBmp, outBmp;
+    int uniR = -1, uniG = -1, uniB = -1;
     std::vector<std::string> positional;
 
     auto need = [&](int& i, const char* n) -> const char* {
@@ -506,6 +678,14 @@ int main(int argc, char* argv[]) {
             else if (c == "all" || c == "ALL") renderR = renderG = renderB = true;
             else { std::cerr << "[ERROR] --color must be R|G|B|all\n"; return 1; }
         }
+        else if (a == "--in")    inBmp  = need(i, "--in");
+        else if (a == "--out")   outBmp = need(i, "--out");
+        else if (a == "--gamma") GAMMA  = static_cast<float>(std::atof(need(i, "--gamma")));
+        else if (a == "--test-uniform") {
+            uniR = std::atoi(need(i, "--test-uniform"));
+            uniG = std::atoi(need(i, "--test-uniform"));
+            uniB = std::atoi(need(i, "--test-uniform"));
+        }
         else if (a == "-h" || a == "--help") { Usage(argv[0]); return 0; }
         else positional.push_back(a);
     }
@@ -534,6 +714,52 @@ int main(int argc, char* argv[]) {
     if (!makePack.empty()) return SavePack(makePack, M, clampedAtLoad) ? 0 : 12;
     if (doStats)  { PrintStats(M, stats.empty() ? nullptr : &stats); return 0; }
     if (probeRow >= 0) { Probe(M, probeRow, probeCol, singleGray, rmode); return 0; }
+    // ============ 逐像素補償 ============
+    if (!inBmp.empty() || uniR >= 0) {
+        InitBlendLut();
+        GammaLut gl; gl.Init(GAMMA);
+
+        InImage in;
+        if (!inBmp.empty()) {
+            if (!ReadBMP(inBmp, in)) return 15;
+        } else {
+            if (uniR < 0 || uniR > 255 || uniG < 0 || uniG > 255 || uniB < 0 || uniB > 255) {
+                std::cerr << "[ERROR] --test-uniform 需三個 0..255 的值\n"; return 1;
+            }
+            MakeUniform(M.cols, M.rows, uniR, uniG, uniB, in);
+            std::printf("[IN] uniform (%d, %d, %d)  %dx%d\n", uniR, uniG, uniB, in.w, in.h);
+        }
+
+        if (in.w != M.cols || in.h != M.rows) {
+            std::cerr << "[ERROR] 尺寸不符:輸入 " << in.w << "x" << in.h
+                      << ",補償圖 " << M.cols << "x" << M.rows << "\n";
+            return 16;
+        }
+
+        if (outBmp.empty()) outBmp = "comp_out.bmp";
+        if (outBmp.has_parent_path()) {
+            std::error_code ec2; fs::create_directories(outBmp.parent_path(), ec2);
+        }
+
+        std::printf("[Apply] gamma=%.4f  round=%s  clamp=%s\n", GAMMA,
+                    rmode == RoundMode::Trunc ? "trunc" : "nearest",
+                    cwhen == ClampWhen::Out ? "out" : "load");
+
+        std::vector<uint8_t> obuf;
+        const auto ta = std::chrono::steady_clock::now();
+        const ApplyStat as = ApplyImage(M, in, gl, rmode, obuf);
+        const auto tb = std::chrono::steady_clock::now();
+
+        if (!WriteBMP24(outBmp, M.cols, M.rows, obuf)) return 14;
+
+        std::printf("  sat>255 : %zu (%.3f%%)\n", as.over, 100.0 * as.over / M.npix);
+        std::printf("  in>224  : %zu (%.3f%%)  [外插區]\n", as.hiIn, 100.0 * as.hiIn / M.npix);
+        std::printf("[Done] %lld ms -> %s\n",
+                    static_cast<long long>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(tb - ta).count()),
+                    outBmp.string().c_str());
+        return 0;
+    }
 
     // --- 輸出 BMP ---
     std::error_code ec;

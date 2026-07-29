@@ -58,7 +58,7 @@ static constexpr int DEFAULT_INDEX_COLS   = 1036;  // 1092 1036
 
 static constexpr int HARDCODED_HSIZE     = 1;
 static constexpr int HARDCODED_VSIZE     = 1;
-static constexpr int HARDCODED_LEVELS[7] = { 20, 32, 64, 96, 128, 192, 224 };
+static constexpr int HARDCODED_LEVELS[7] = { 24, 32, 64, 96, 128, 192, 224 };
 
 // Flash (對齊 SPI_read.c：QSPI 讀取 + 尾端 4-byte checksum)
 #ifndef NO_FLASH
@@ -410,6 +410,51 @@ inline float CDMC_GetContrib(const ContribCache& cache, int id, int ch) {
     return cache.data[id][ch];
 }
 
+// ===================== Gamma (線性光合成) =====================
+// 驅動碼經 gamma 曲線才變成亮度,所以「三個次像素同時點亮」要在
+// 線性光空間相加,不能直接把碼相加。
+static float CDMC_GAMMA = 2.2f;          // --gamma 可覆寫
+
+struct CDMC_GammaLut {
+    static constexpr int   N    = 8192;
+    static constexpr float VMAX = 1024.0f;   // 涵蓋外插後的最大值
+    std::vector<float> fwd;
+    float g = 2.2f, inv = 1.0f / 2.2f;
+    bool  ready = false;
+
+    void Init(float gamma) {
+        g = gamma; inv = 1.0f / gamma;
+        fwd.resize(N + 1);
+        for (int i = 0; i <= N; ++i)
+            fwd[i] = std::pow((VMAX * i / N) / 255.0f, g);
+        ready = true;
+    }
+    inline float Fwd(float v) const {          // 驅動碼 -> 線性光
+        if (v <= 0.0f) return 0.0f;
+        if (v >= VMAX) return std::pow(v / 255.0f, g);
+        const float x = v * (N / VMAX);
+        const int   i = static_cast<int>(x);
+        return fwd[i] + (fwd[i + 1] - fwd[i]) * (x - i);
+    }
+    inline float Inv(float L) const {          // 線性光 -> 驅動碼
+        return (L <= 0.0f) ? 0.0f : 255.0f * std::pow(L, inv);
+    }
+};
+
+static CDMC_GammaLut g_gamma;
+
+// 三個來源在線性光空間相加後還原成驅動碼。
+// 只有一個來源非零時直接取值 (γ⁻¹(γ(x)) = x),避免無謂的浮點誤差。
+inline float CDMC_LinearAdd3(float a, float b, float c)
+{
+    int nz = 0; float only = 0.0f;
+    if (a > 0.0f) { ++nz; only = a; }
+    if (b > 0.0f) { ++nz; only = b; }
+    if (c > 0.0f) { ++nz; only = c; }
+    if (nz <= 1) return only;
+    return g_gamma.Inv(g_gamma.Fwd(a) + g_gamma.Fwd(b) + g_gamma.Fwd(c));
+}
+
 // ===================== Framebuffer 直顯 =====================
 struct Framebuffer {
     int fd = -1;
@@ -526,19 +571,26 @@ void CDMC_RenderOneColorToFB(Framebuffer& fb,
 }
 
 // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>> [TAG:WHITE] >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-// White 合併：把 R / G / B 三個 index 的色補貢獻逐像素相加 (再 clamp 0~255)。
+// White 合併：把 R / G / B 三個 index 的貢獻在「線性光空間」相加後還原成驅動碼。
 //   物理意義 = R、G、B 三個次像素同時點亮 → 整體呈現白色。
+//   ★ 注意：亮度可以相加，驅動碼不行。驅動碼要先經 ^gamma 轉成光、
+//     相加、再 ^(1/gamma) 轉回來。直接把碼相加會高估 25~35%。
 //   [TAG:WHITE-RGB] 三色可各自指定不同的 gray (gR / gG / gB)。
-//   (若要的是平均而非相加，把下面三行各乘 1.0f/3.0f 即可)
 inline void CDMC_WhitePixel(const ContribCache& rC,
                             const ContribCache& gC,
                             const ContribCache& bC,
                             int rId, int gId, int bId,
                             uint8_t& oR, uint8_t& oG, uint8_t& oB)
 {
-    const float fr = CDMC_GetContrib(rC, rId, 0) + CDMC_GetContrib(gC, gId, 0) + CDMC_GetContrib(bC, bId, 0);
-    const float fg = CDMC_GetContrib(rC, rId, 1) + CDMC_GetContrib(gC, gId, 1) + CDMC_GetContrib(bC, bId, 1);
-    const float fb = CDMC_GetContrib(rC, rId, 2) + CDMC_GetContrib(gC, gId, 2) + CDMC_GetContrib(bC, bId, 2);
+    const float fr = CDMC_LinearAdd3(CDMC_GetContrib(rC, rId, 0),
+                                     CDMC_GetContrib(gC, gId, 0),
+                                     CDMC_GetContrib(bC, bId, 0));
+    const float fg = CDMC_LinearAdd3(CDMC_GetContrib(rC, rId, 1),
+                                     CDMC_GetContrib(gC, gId, 1),
+                                     CDMC_GetContrib(bC, bId, 1));
+    const float fb = CDMC_LinearAdd3(CDMC_GetContrib(rC, rId, 2),
+                                     CDMC_GetContrib(gC, gId, 2),
+                                     CDMC_GetContrib(bC, bId, 2));
     oR = (uint8_t)CDMC_Clamp8((int)std::lround(fr));
     oG = (uint8_t)CDMC_Clamp8((int)std::lround(fg));
     oB = (uint8_t)CDMC_Clamp8((int)std::lround(fb));
@@ -884,6 +936,7 @@ static void PrintUsage(const char* exe)
         "  --gray-r N        [TAG:WHITE-RGB] W 合併時 R 通道灰階 0..255 (0=該色不亮)\n"
         "  --gray-g N        [TAG:WHITE-RGB] W 合併時 G 通道灰階 0..255\n"
         "  --gray-b N        [TAG:WHITE-RGB] W 合併時 B 通道灰階 0..255\n"
+        "  --gamma G         [TAG:WHITE] 線性光合成的 gamma (預設 2.2, 1.0 = 舊的碼直接相加)\n"
         "  --rows N          Index 行數 (預設 " << DEFAULT_INDEX_ROWS << ")\n"
         "  --cols N          Index 欄數 (預設 " << DEFAULT_INDEX_COLS << ")\n"
         "  --save-csv        另外輸出 6 張中間 CSV\n"
@@ -928,6 +981,7 @@ int main(int argc, char* argv[])
         bool alsoBmp   = false;
         bool vtGraphics = false;
         std::string fbDev = "/dev/fb0";
+        float gammaVal = 2.2f;                     // 線性光合成用的 gamma
 
         // --- 位置參數 ---
         std::vector<std::string> positional;
@@ -963,6 +1017,11 @@ int main(int argc, char* argv[])
             else if (a == "--also-bmp")       { alsoBmp = true; }
             else if (a == "--vt")             { vtGraphics = true; }
             else if (a == "--fbdev")          { if (++i >= argc) { std::cerr << "[ERROR] --fbdev needs a path.\n"; return 1; } fbDev = argv[i]; }
+            else if (a == "--gamma") {
+                if (++i >= argc) { std::cerr << "[ERROR] --gamma needs a number.\n"; return 1; }
+                gammaVal = static_cast<float>(std::atof(argv[i]));
+                if (gammaVal <= 0.0f) { std::cerr << "[ERROR] --gamma must be > 0.\n"; return 1; }
+            }
             else if (a == "--rows")           { if (!readIntArg(i, indexRows, "--rows")) return 1; }
             else if (a == "--cols")           { if (!readIntArg(i, indexCols, "--cols")) return 1; }
             else if (a == "--dump-hex")       { if (!readIntArg(i, dumpHexBytes, "--dump-hex")) return 1; }
@@ -1035,6 +1094,9 @@ int main(int argc, char* argv[])
             if (levels[i] <= levels[i - 1])
                 throw std::runtime_error("Levels must be strictly increasing.");
 
+        CDMC_GAMMA = gammaVal;
+        g_gamma.Init(CDMC_GAMMA);
+        std::printf("[GAMMA] %.4f (White 走線性光相加)\n", CDMC_GAMMA);
         Layout layout{ indexRows, indexCols, RULE_ROWS, RULE_COLS };
 
         // --- 1. 取得 raw bin ---
@@ -1265,7 +1327,7 @@ int main(int argc, char* argv[])
                         CDMC_RenderWhiteSplitted(gWR, gWG, gWB, levels, hSize, vSize,
                             R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule, bW, w, h);
                         char name[80];
-                        std::snprintf(name, sizeof(name), "CDMC_render_W_r%03d_g%03d_b%03d.bmp", gWR, gWG, gWB);
+                        std::snprintf(name, sizeof(name), "Wr%03dg%03db%03d.bmp", gWR, gWG, gWB);
                         WriteBMP24((outFolder / name).string(), w, h, bW);
                         std::cout << "[FB] also wrote " << name << "\n";
                     }
@@ -1297,7 +1359,7 @@ int main(int argc, char* argv[])
                             bR, bG, bB, w, h);
                         const std::vector<uint8_t>& src = (col=='R')?bR:(col=='G')?bG:bB;
                         char name[64];
-                        std::snprintf(name, sizeof(name), "CDMC_render_%c_g%03d.bmp", col, g);
+                         std::snprintf(name, sizeof(name), "%c%03d.bmp", col, g);
                         WriteBMP24((outFolder / name).string(), w, h, src);
                         std::cout << "[FB] also wrote " << name << "\n";
                     }
@@ -1343,7 +1405,7 @@ int main(int argc, char* argv[])
         // 其餘 (單色 R/G/B、或 White 同灰階掃描) 走灰階列表
         std::vector<int> grayLevels;
         if (singleGray > 0) grayLevels = { singleGray };
-        else                grayLevels = { 20, 32, 64, 96, 128, 192, 224 };
+        else                grayLevels = { 24, 32, 64, 96, 128, 192, 224 };
 
         std::cout << "----------------- Render -----------------\n"
                   << "[Levels] ";
@@ -1369,7 +1431,7 @@ int main(int argc, char* argv[])
                 std::vector<uint8_t> bufW; int w = 0, h = 0;
                 CDMC_RenderWhiteSplitted(gl, gl, gl, levels, hSize, vSize,
                     R_Index, G_Index, B_Index, R_Rule, G_Rule, B_Rule, bufW, w, h);
-                std::snprintf(name, sizeof(name), "CDMC_render_W_g%03d.bmp", gl);
+                std::snprintf(name, sizeof(name), "W%03d.bmp", gl);
                 WriteBMP24((outFolder / name).string(), w, h, bufW);
                 std::cout << "done W (" << w << " x " << h << ")\n";
                 continue;
@@ -1385,15 +1447,15 @@ int main(int argc, char* argv[])
                 bufR, bufG, bufB, w, h);
 
             if (renderR) {
-                std::snprintf(name, sizeof(name), "CDMC_render_R_g%03d.bmp", gl);
+                std::snprintf(name, sizeof(name), "R%03d.bmp", gl);
                 WriteBMP24((outFolder / name).string(), w, h, bufR);
             }
             if (renderG) {
-                std::snprintf(name, sizeof(name), "CDMC_render_G_g%03d.bmp", gl);
+                std::snprintf(name, sizeof(name), "G%03d.bmp", gl);
                 WriteBMP24((outFolder / name).string(), w, h, bufG);
             }
             if (renderB) {
-                std::snprintf(name, sizeof(name), "CDMC_render_B_g%03d.bmp", gl);
+                std::snprintf(name, sizeof(name), "B%03d.bmp", gl);
                 WriteBMP24((outFolder / name).string(), w, h, bufB);
             }
 
