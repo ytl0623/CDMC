@@ -17,11 +17,11 @@ def calculate_psnr(img1, img2):
     return psnr
 
 def main():
-    dir_bmpout = r"./ori"
-    dir_cdmc = r"./bmp_out"
+    dir_bmpout = r"../1036x660"
+    dir_cdmc = r"../1036x660/csv"
 
-    values = [20, 32, 64, 96, 128, 192, 224]
-    colors = ['R', 'G', 'B']   # ← RGB 一起測
+    values = [24, 32, 64, 96, 128, 192, 224]
+    colors = ['R', 'G', 'B']
 
     # 印出表格標頭
     print(f"{'BMPout 檔案':<15} | {'CDMC 檔案':<30} | {'PSNR (dB)':<10}")
@@ -32,8 +32,8 @@ def main():
 
     for color in colors:
         for val in values:
-            file1_name = f"{color}{val}.bmp"
-            file2_name = f"CDMC_render_{color}_g{str(val).zfill(3)}.bmp"
+            file1_name = f"{color}{str(val).zfill(3)}.bmp"
+            file2_name = f"{color}{str(val).zfill(3)}.bmp"
 
             path1 = os.path.join(dir_bmpout, file1_name)
             path2 = os.path.join(dir_cdmc, file2_name)
