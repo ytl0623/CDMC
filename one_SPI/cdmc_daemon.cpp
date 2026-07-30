@@ -18,14 +18,6 @@
 #include <sys/ioctl.h>
 #include <linux/kd.h>
 
-static void set_console_graphics() {
-    int fd = open("/dev/tty0", O_RDWR);
-    if (fd < 0) { fprintf(stderr, "[WARN] cannot open /dev/tty0\n"); return; }
-    ioctl(fd, KDSETMODE, KD_GRAPHICS);
-    close(fd);
-    fprintf(stderr, "[OK  ] console -> KD_GRAPHICS\n");
-}
-
 // ─── 設定 ─────────────────────────────────────────
 static const char*   PORT      = "/dev/ttyUSB0";
 static const speed_t BAUD      = B3000000;            // 與 uart2.cpp 一致
@@ -35,6 +27,9 @@ static const char*   WORK_DIR  = "/home/auo/Desktop/CDMC/one_SPI";
 static const char*   SHOW_DIR  = "./show";
 
 static const char*   FB_DEV    = "/dev/fb0";          // framebuffer 裝置
+
+static const char*   BMP_DIR   = "./test";   // 1.bmp ~ 4.bmp 放這裡
+static const int     BMP_MAX   = 4;         // 允許的最大索引
 
 // 顯示前是否把 console 切到圖形模式 (KD_GRAPHICS)，避免游標/kernel 訊息蓋住畫面。
 #define USE_VT_GRAPHICS 1
@@ -54,6 +49,8 @@ static const uint8_t CMD_SHOW_RGB  = 0x06;  // 記錄 B_val + 合併顯示 (R_va
 static const uint8_t CMD_SET_R_ORI  = 0x07;  // 記錄 R_ori (不顯示)
 static const uint8_t CMD_SET_G_ORI  = 0x08;  // 記錄 G_ori (不顯示)
 static const uint8_t CMD_SHOW_ORI   = 0x09;  // 記錄 B_ori + 純色顯示
+
+static const uint8_t CMD_SHOW_BMP   = 0x0A;
 
 static const uint8_t EXPECT_VALUE  = 0x01;  // 00~03 的 txBytes[1] 固定 0x01
 
@@ -229,13 +226,52 @@ static int run_show_ori(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #else
     std::snprintf(cmd, sizeof(cmd),
-    "./cdmc_bin_to_bmp test.bin --fb --ori -r %d -g %d -b %d --fbdev %s --vt",
+    "./cdmc_bin_to_bmp test.bin --fb --ori -r %d -g %d -b %d --fbdev %s",
     (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #endif
 
     int rc = run_cmd("RENDER+SHOW(ORI)", cmd);
     if (rc != 0) {
         fprintf(stderr, "[ERR ] ori render/show failed (code=%d)\n", rc);
+        return rc;
+    }
+    return 0;
+}
+
+// ─── 直接顯示既有 BMP 檔 ───────────────────────────
+//   val = 1~4 → BMP_DIR/1.bmp ~ BMP_DIR/4.bmp
+//   回傳 exit code (0 = 成功)，索引不合法或檔案不存在回 -1。
+static int run_show_bmp(uint8_t idx) {
+    if (idx < 1 || idx > BMP_MAX) {
+        fprintf(stderr, "[ERR ] invalid bmp index %d (allow 1~%d)\n",
+                (int)idx, BMP_MAX);
+        return -1;
+    }
+
+    char path[256];
+    std::snprintf(path, sizeof(path), "%s/%d.bmp", BMP_DIR, (int)idx);
+
+    if (access(path, R_OK) != 0) {
+        fprintf(stderr, "[ERR ] cannot read %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+
+    ensure_fb_free();
+
+    char cmd[384];
+#if USE_VT_GRAPHICS
+    std::snprintf(cmd, sizeof(cmd),
+        "./cdmc_bin_to_bmp --show \"%s\" --fb --fbdev %s --vt --fit",
+        path, FB_DEV);
+#else
+    std::snprintf(cmd, sizeof(cmd),
+        "./cdmc_bin_to_bmp --show \"%s\" --fb --fbdev %s --fit",
+        path, FB_DEV);
+#endif
+
+    int rc = run_cmd("SHOW_BMP", cmd);
+    if (rc != 0) {
+        fprintf(stderr, "[ERR ] show bmp failed (code=%d)\n", rc);
         return rc;
     }
     return 0;
@@ -414,6 +450,16 @@ int main() {
             send_result(fd, frame, rc == 0);   // 顯示失敗回 FF
 
             R_ori = 0; G_ori = 0; B_ori = 0;
+            break;
+        }
+
+        case CMD_SHOW_BMP:
+        {
+            fprintf(stderr, "[ACT ] Show BMP  index=%d\n", (int)val);
+            int rc = run_show_bmp(val);
+
+            delay_before_ack();
+            send_result(fd, frame, rc == 0);   // 索引錯誤/檔案不存在/顯示失敗 → 回 FF
             break;
         }
 
