@@ -3,6 +3,9 @@
 // 編譯:
 //   g++ -O3 -std=c++17 -fopenmp cdmc_bin_to_bmp.cpp -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,. -o cdmc_bin_to_bmp
 //
+//   若只需要 BMP / 純顯示功能 (不接 FT4222), 可免掉 ft4222 相依:
+//   g++ -O3 -std=c++17 -fopenmp -DNO_FLASH cdmc_bin_to_bmp.cpp -lpthread -o cdmc_bin_to_bmp
+//
 // 輸出 BMP:
 //   ./cdmc_bin_to_bmp test.bin ./out --color all              21 張補償圖
 //   ./cdmc_bin_to_bmp test.bin ./out --color B --gray 192     單張
@@ -11,8 +14,13 @@
 //   ./cdmc_bin_to_bmp test.bin ./out --ori -r 24 -g 24 -b 24  純色不補償 (校正前基準)
 //
 // 直接顯示到螢幕 (framebuffer):
-//   sudo ./cdmc_bin_to_bmp test.bin --fb --color R --gray 224
-//   sudo ./cdmc_bin_to_bmp test.bin --fb --in auo.bmp
+//   ./cdmc_bin_to_bmp test.bin --fb --color R --gray 224
+//   ./cdmc_bin_to_bmp test.bin --fb --in ./test/auo.bmp
+//
+// 純顯示 BMP (不做色補, 不需要 bin / flash):
+//   ./cdmc_bin_to_bmp --fb --show ./pics/logo.bmp
+//   ./cdmc_bin_to_bmp --fb --dir ./pics --show logo.bmp
+//   ./cdmc_bin_to_bmp --fb --dir ./pics --delay 3000          整個資料夾輪播
 
 #include <algorithm>
 #include <array>
@@ -30,6 +38,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -363,7 +372,7 @@ static ContribCache BuildContribCache(const IntTable& rule, const IndexMeta& met
     cache.maxId = meta.maxId;
     cache.data.assign(static_cast<std::size_t>(meta.maxId) + 1, { 0.0f, 0.0f, 0.0f });
     for (int c = 0; c <= meta.maxId; ++c) {
-        if (!meta.used[c]) continue;
+        if (c >= static_cast<int>(meta.used.size()) || !meta.used[c]) continue;
         cache.data[c][0] = CDMC_RuleInterp10Seg(rule, c, gray, levels, 0);
         cache.data[c][1] = CDMC_RuleInterp10Seg(rule, c, gray, levels, 1);
         cache.data[c][2] = CDMC_RuleInterp10Seg(rule, c, gray, levels, 2);
@@ -515,6 +524,7 @@ struct Framebuffer {
 
     // BGR top-down buffer -> 螢幕置中
     void Blit(const std::vector<uint8_t>& bgr, int w, int h) {
+        if (!mem || w <= 0 || h <= 0) return;
         const int offX = (sw > w) ? (sw - w) / 2 : 0;
         const int offY = (sh > h) ? (sh - h) / 2 : 0;
         const int cw = std::min(w, sw - offX);
@@ -668,6 +678,72 @@ static bool ReadBMP(const fs::path& path, InImage& img) {
     std::printf("[IN] %s  %dx%d  %ubpp  %s\n", path.filename().string().c_str(),
                 img.w, img.h, ih.bitCount, topDown ? "top-down" : "bottom-up");
     return true;
+}
+
+// ===================== 純顯示 (不做任何色補) =====================
+// 收集播放清單: 給檔案 -> 1 張; 給資料夾 -> 依檔名排序的所有 *.bmp
+static bool BuildPlaylist(const fs::path& p, std::vector<fs::path>& out) {
+    out.clear();
+    std::error_code ec;
+
+    if (fs::is_directory(p, ec)) {
+        fs::directory_iterator it(p, ec);
+        if (ec) {
+            std::cerr << "[ERROR] 無法讀取資料夾: " << p.string()
+                      << " (" << ec.message() << ")\n";
+            return false;
+        }
+        for (const auto& de : it) {
+            std::error_code e2;
+            if (!de.is_regular_file(e2) || e2) continue;
+            std::string ext = de.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (ext == ".bmp") out.push_back(de.path());
+        }
+        std::sort(out.begin(), out.end());
+        if (out.empty()) {
+            std::cerr << "[ERROR] 資料夾內找不到 .bmp: " << p.string() << "\n";
+            return false;
+        }
+        std::printf("[SHOW] playlist: %zu 張  <- %s\n", out.size(), p.string().c_str());
+        return true;
+    }
+
+    if (fs::exists(p, ec)) { out.push_back(p); return true; }
+
+    std::cerr << "[ERROR] 找不到路徑: " << p.string() << "\n";
+    return false;
+}
+
+// 最近鄰縮放 (top-down BGR)。純顯示刻意不做內插, 避免改動量測用的灰階值。
+static void ScaleNearestBGR(const std::vector<uint8_t>& src, int sw, int sh,
+                            std::vector<uint8_t>& dst, int dw, int dh) {
+    dst.assign(static_cast<std::size_t>(dw) * dh * 3, 0);
+    for (int y = 0; y < dh; ++y) {
+        const int sy = static_cast<int>(static_cast<int64_t>(y) * sh / dh);
+        const uint8_t* s = src.data() + static_cast<std::size_t>(sy) * sw * 3;
+        uint8_t* d = dst.data() + static_cast<std::size_t>(y) * dw * 3;
+        for (int x = 0; x < dw; ++x, d += 3) {
+            const uint8_t* p = s + static_cast<std::size_t>(
+                static_cast<int64_t>(x) * sw / dw) * 3;
+            d[0] = p[0]; d[1] = p[1]; d[2] = p[2];
+        }
+    }
+}
+
+// --fit: 只縮小, 不放大。小於螢幕時交給 Blit 置中即可。
+static void FitToScreen(std::vector<uint8_t>& buf, int& w, int& h, int sw, int sh) {
+    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
+    const double s = std::min(static_cast<double>(sw) / w, static_cast<double>(sh) / h);
+    if (s >= 1.0) return;
+    const int nw = std::max(1, static_cast<int>(w * s));
+    const int nh = std::max(1, static_cast<int>(h * s));
+    std::vector<uint8_t> tmp;
+    ScaleNearestBGR(buf, w, h, tmp, nw, nh);
+    buf.swap(tmp);
+    std::printf("[SHOW] fit %dx%d -> %dx%d (nearest)\n", w, h, nw, nh);
+    w = nw; h = nh;
 }
 
 // ===================== 渲染到 BGR buffer =====================
@@ -892,6 +968,7 @@ static void PrintUsage(const char* exe) {
 #ifndef NO_FLASH
         "  sudo " << exe << " --flash [outFolder] [options]\n"
 #endif
+        "  sudo " << exe << " --fb --show <bmp|dir> [options]     (純顯示, 不需 bin)\n"
         "\n輸出 BMP:\n"
         "  " << exe << " cdmc.bin ./out --color all             21 張補償圖\n"
         "  " << exe << " cdmc.bin ./out --color B --gray 192    單張\n"
@@ -902,7 +979,13 @@ static void PrintUsage(const char* exe) {
         "  sudo " << exe << " --flash --fb --color R --gray 224\n"
         "  sudo " << exe << " --flash --fb --in target.bmp\n"
         "  sudo " << exe << " --flash --serve --vt\n"
-        "      stdin: \"R 224\" / \"W 100\" / \"W 80 128 100\" / \"I /tmp/x.bmp\" / \"q\"\n"
+        "      stdin: \"R 224\" / \"W 100\" / \"W 80 128 100\" / \"I /tmp/x.bmp\"\n"
+        "             \"S /tmp/pics\" / \"N\" / \"P\" / \"q\"\n"
+        "\n純顯示 BMP (完全不做色補, 像素原值送到 framebuffer):\n"
+        "  sudo " << exe << " --fb --vt --show ./pics/logo.bmp        指定圖片\n"
+        "  sudo " << exe << " --fb --vt --dir ./pics --show logo.bmp  指定資料夾 + 指定圖片\n"
+        "  sudo " << exe << " --fb --vt --dir ./pics --delay 3000     整個資料夾依檔名輪播\n"
+        "  " << exe << " --show ./pics ./out                          無 --fb: 正規化成 24bpp BMP\n"
         "\nHardcoded: hSize=" << HARDCODED_HSIZE << "  vSize=" << HARDCODED_VSIZE
         << "  Levels={ ";
     for (int i = 0; i < 7; ++i) {
@@ -912,13 +995,22 @@ static void PrintUsage(const char* exe) {
     std::cerr <<
         " }\n"
         "\nInput / Render:\n"
-        "  --in <bmp>        目標影像 (須為 index 尺寸, 24/32bpp 未壓縮)\n"
+        "  --in <bmp>        目標影像, 逐像素補償 (須為 index 尺寸, 24/32bpp 未壓縮)\n"
         "  --color R/G/B/W/all  W=白畫面; --fb 時請給單一色\n"
         "  --gray N          灰階 1..255 (省略則掃 7 個 GL; --fb 預設 128)\n"
         "  --gray-r/-g/-b N  W 合併時三色各自灰階 0..255\n"
         "  --ori             純色不查 rule、不內插\n"
         "  -r/-g/-b N        --ori 的三通道值 (未指定 = 0)\n"
         "  --gamma G         線性光合成 gamma (預設 2.2, 1.0 = 碼直接相加)\n"
+        "\n純顯示 (Pure show):\n"
+        "  --show <bmp|dir>  純顯示: 不查 index/rule、不補償、不過 gamma\n"
+        "                    給資料夾 = 依檔名排序播放所有 *.bmp\n"
+        "                    非 --serve 時不需要 bin / --flash\n"
+        "  --dir <folder>    --show / --in 相對路徑的基底\n"
+        "                    只給 --dir (無 --show/--in/--color/--ori) = 輪播整個資料夾\n"
+        "  --delay <ms>      資料夾輪播間隔 (預設 2000, 0 = 不等待)\n"
+        "  --fit             影像大於螢幕時等比例縮小 (最近鄰); 預設是置中裁切\n"
+        "                    小於螢幕一律置中, 不放大\n"
         "\nFramebuffer:\n"
         "  --fb              渲染後直接寫入 framebuffer\n"
         "  --serve           常駐: 資料只讀一次, stdin 每行即時顯示\n"
@@ -942,7 +1034,8 @@ static void PrintUsage(const char* exe) {
         "  R224.bmp / G128.bmp / B024.bmp        單色補償圖\n"
         "  W224.bmp / Wr080g128b100.bmp          白 / 三色各自灰階\n"
         "  ori_r024_g024_b024.bmp                純色基準\n"
-        "  <輸入檔名>_comp.bmp                   --in 的輸出\n";
+        "  <輸入檔名>_comp.bmp                   --in 的輸出\n"
+        "  <輸入檔名>_show.bmp                   --show 無 --fb 時的輸出\n";
 }
 
 // ===================== Main =====================
@@ -967,6 +1060,11 @@ int main(int argc, char* argv[]) {
         std::string fbDev = "/dev/fb0";
         float gammaVal = 2.2f;
         fs::path inBmp;
+
+        // 純顯示
+        fs::path showPath, baseDir;
+        int  showDelayMs = 2000;
+        bool fitScreen = false;
 
         std::vector<std::string> positional;
 
@@ -993,6 +1091,7 @@ int main(int argc, char* argv[]) {
             else if (a == "--serve")       { serveMode = true; fbMode = true; }
             else if (a == "--also-bmp")      alsoBmp = true;
             else if (a == "--vt")            vtGraphics = true;
+            else if (a == "--fit")           fitScreen = true;
             else if (a == "--fbdev") {
                 if (++i >= argc) { std::cerr << "[ERROR] --fbdev needs a path.\n"; return 1; }
                 fbDev = argv[i];
@@ -1000,6 +1099,19 @@ int main(int argc, char* argv[]) {
             else if (a == "--in") {
                 if (++i >= argc) { std::cerr << "[ERROR] --in needs a path.\n"; return 1; }
                 inBmp = argv[i];
+            }
+            else if (a == "--show") {
+                if (++i >= argc) { std::cerr << "[ERROR] --show needs a path.\n"; return 1; }
+                showPath = argv[i];
+            }
+            else if (a == "--dir") {
+                if (++i >= argc) { std::cerr << "[ERROR] --dir needs a path.\n"; return 1; }
+                baseDir = argv[i];
+            }
+            else if (a == "--delay") {
+                if (++i >= argc) { std::cerr << "[ERROR] --delay needs a number.\n"; return 1; }
+                showDelayMs = std::atoi(argv[i]);
+                if (showDelayMs < 0) showDelayMs = 0;
             }
             else if (a == "--gamma") {
                 if (++i >= argc) { std::cerr << "[ERROR] --gamma needs a number.\n"; return 1; }
@@ -1047,10 +1159,30 @@ int main(int argc, char* argv[]) {
             else positional.push_back(a);
         }
 
+        // --- 純顯示 / 路徑基底解析 (必須在參數迴圈全部跑完之後) ---
+        if (!baseDir.empty()) {
+            if (!showPath.empty() && showPath.is_relative()) showPath = baseDir / showPath;
+            if (!inBmp.empty()    && inBmp.is_relative())    inBmp    = baseDir / inBmp;
+            // 只給 --dir 而沒指定任何畫面內容 -> 輪播整個資料夾
+            if (showPath.empty() && inBmp.empty() && !colorExplicit && !oriMode)
+                showPath = baseDir;
+        }
+        if (!showPath.empty() && !inBmp.empty()) {
+            std::cerr << "[WARN] --show 與 --in 同時給定, 以 --show (純顯示) 為準\n";
+            inBmp.clear();
+        }
+        const bool pureShow = !showPath.empty();
+        if (pureShow && (colorExplicit || oriMode))
+            std::cerr << "[WARN] --show 為純顯示, 忽略 --color / --ori / --gray\n";
+
+        // 純顯示不需要補償資料; --serve 若同時給 --show 也視為純顯示服務
+        const bool needData = !pureShow;
+
         // --- 位置參數 ---
         std::size_t expected;
-        if (fromFlash) expected = (fbMode || serveMode) ? 0 : 1;
-        else           expected = (fbMode || serveMode) ? 1 : 2;
+        if      (!needData) expected = 0;                                  // 只剩可選的 outFolder
+        else if (fromFlash) expected = (fbMode || serveMode) ? 0 : 1;
+        else                expected = (fbMode || serveMode) ? 1 : 2;
         if (!inBmp.empty() && expected > 0) --expected;   // --in 時 outFolder 可省
 
         if (positional.size() < expected) {
@@ -1062,7 +1194,13 @@ int main(int argc, char* argv[]) {
 
         std::size_t pi = 0;
         fs::path binPath;
-        if (!fromFlash) binPath = positional[pi++];
+        if (needData && !fromFlash) {
+            binPath = positional[pi++];
+        } else if (!needData && positional.size() >= 2) {
+            // 純顯示卻仍給了 bin: 第一個位置參數當成 bin 忽略, 第二個才是 outFolder
+            std::cerr << "[WARN] 純顯示不需要 bin, 忽略位置參數: " << positional[0] << "\n";
+            ++pi;
+        }
         const fs::path outFolder = (pi < positional.size())
                                  ? fs::path(positional[pi++]) : fs::path(".");
 
@@ -1078,73 +1216,81 @@ int main(int argc, char* argv[]) {
         CDMC_GAMMA = gammaVal;
         g_gamma.Init(CDMC_GAMMA);
         InitBlendLut(levels);
-        std::printf("[GAMMA] %.4f (多來源走線性光相加)\n", CDMC_GAMMA);
+        if (needData)
+            std::printf("[GAMMA] %.4f (多來源走線性光相加)\n", CDMC_GAMMA);
 
         const Layout layout{ indexRows, indexCols, RULE_ROWS, RULE_COLS };
 
-        // --- 1. 取得 raw bin ---
-        std::vector<uint8_t> raw;
+        // --- 1./2. 取得 raw bin 並解析 6 張表 (純顯示時整段跳過) ---
+        IntTable  R_Index, G_Index, B_Index;
+        IntTable  R_Rule,  G_Rule,  B_Rule;
+        IndexMeta metaR, metaG, metaB;
         std::string baseName;
+        bool dataLoaded = false;
 
-        if (fromFlash) {
+        if (needData) {
+            std::vector<uint8_t> raw;
+
+            if (fromFlash) {
 #ifdef NO_FLASH
-            std::cerr << "[ERROR] Flash mode disabled at compile time (NO_FLASH).\n";
-            return 30;
+                std::cerr << "[ERROR] Flash mode disabled at compile time (NO_FLASH).\n";
+                return 30;
 #else
-            const std::size_t flashSize = layout.TotalBytes() + CHECKSUM_BYTES;
-            if (flashOffset >= flashSize - CHECKSUM_BYTES) {
-                std::cerr << "[ERROR] --flash-offset 超出資料區\n"; return 30;
-            }
-            const std::size_t dataBytes = flashSize - CHECKSUM_BYTES - flashOffset;
-            uint32_t checksum = 0;
-            if (!ReadFlashViaFt4222(raw, dataBytes, flashOffset, flashSize, checksum))
-                return 31;
-            if (!saveBinPath.empty()) {
-                std::ofstream ofs(saveBinPath, std::ios::binary | std::ios::trunc);
-                if (!ofs) std::cerr << "[WARN] Cannot save bin to " << saveBinPath.string() << "\n";
-                else {
-                    ofs.write(reinterpret_cast<const char*>(raw.data()),
-                              static_cast<std::streamsize>(raw.size()));
-                    std::cout << "Raw bin saved: " << saveBinPath.string() << "\n";
+                const std::size_t flashSize = layout.TotalBytes() + CHECKSUM_BYTES;
+                if (flashOffset >= flashSize - CHECKSUM_BYTES) {
+                    std::cerr << "[ERROR] --flash-offset 超出資料區\n"; return 30;
                 }
-            }
+                const std::size_t dataBytes = flashSize - CHECKSUM_BYTES - flashOffset;
+                uint32_t checksum = 0;
+                if (!ReadFlashViaFt4222(raw, dataBytes, flashOffset, flashSize, checksum))
+                    return 31;
+                if (!saveBinPath.empty()) {
+                    std::ofstream ofs(saveBinPath, std::ios::binary | std::ios::trunc);
+                    if (!ofs) std::cerr << "[WARN] Cannot save bin to " << saveBinPath.string() << "\n";
+                    else {
+                        ofs.write(reinterpret_cast<const char*>(raw.data()),
+                                  static_cast<std::streamsize>(raw.size()));
+                        std::cout << "Raw bin saved: " << saveBinPath.string() << "\n";
+                    }
+                }
 #endif
+            } else {
+                if (!fs::exists(binPath)) {
+                    std::cerr << "[ERROR] File not found: " << binPath.string() << "\n"; return 2;
+                }
+                std::ifstream ifs(binPath, std::ios::binary | std::ios::ate);
+                if (!ifs) { std::cerr << "[ERROR] Cannot open: " << binPath.string() << "\n"; return 3; }
+                const std::streamsize fileSize = ifs.tellg();
+                ifs.seekg(0, std::ios::beg);
+                raw.resize(static_cast<std::size_t>(fileSize));
+                if (!ifs.read(reinterpret_cast<char*>(raw.data()), fileSize)) {
+                    std::cerr << "[ERROR] Failed to read file.\n"; return 5;
+                }
+                baseName = binPath.stem().string();
+                std::cout << "Reading from file: " << binPath.string()
+                          << " (" << fileSize << " bytes)\n";
+            }
+
+            if (!ParseBinToTables(raw, layout, R_Index, G_Index, B_Index,
+                                  R_Rule, G_Rule, B_Rule, dumpHexBytes)) return 20;
+
+            if (R_Rule.cols != RULE_COLS || G_Rule.cols != RULE_COLS || B_Rule.cols != RULE_COLS)
+                throw std::runtime_error("Rule 欄數必須為 21");
+
+            std::cout << "----------------- Decoded -----------------\n"
+                      << "Index   = " << R_Index.rows << " x " << R_Index.cols << " (x3)\n"
+                      << "R_Rule  valid rows: " << CountNonZeroRows(R_Rule) << "\n"
+                      << "G_Rule  valid rows: " << CountNonZeroRows(G_Rule) << "\n"
+                      << "B_Rule  valid rows: " << CountNonZeroRows(B_Rule) << "\n";
+
+            // Index 的固定屬性只算一次
+            metaR = BuildIndexMeta(R_Index, RULE_ROWS);
+            metaG = BuildIndexMeta(G_Index, RULE_ROWS);
+            metaB = BuildIndexMeta(B_Index, RULE_ROWS);
+            dataLoaded = true;
         } else {
-            if (!fs::exists(binPath)) {
-                std::cerr << "[ERROR] File not found: " << binPath.string() << "\n"; return 2;
-            }
-            std::ifstream ifs(binPath, std::ios::binary | std::ios::ate);
-            if (!ifs) { std::cerr << "[ERROR] Cannot open: " << binPath.string() << "\n"; return 3; }
-            const std::streamsize fileSize = ifs.tellg();
-            ifs.seekg(0, std::ios::beg);
-            raw.resize(static_cast<std::size_t>(fileSize));
-            if (!ifs.read(reinterpret_cast<char*>(raw.data()), fileSize)) {
-                std::cerr << "[ERROR] Failed to read file.\n"; return 5;
-            }
-            baseName = binPath.stem().string();
-            std::cout << "Reading from file: " << binPath.string()
-                      << " (" << fileSize << " bytes)\n";
+            std::cout << "[SHOW] 純顯示模式: 不讀 bin / flash, 不做任何色補\n";
         }
-
-        // --- 2. 解析 6 張表 ---
-        IntTable R_Index, G_Index, B_Index;
-        IntTable R_Rule,  G_Rule,  B_Rule;
-        if (!ParseBinToTables(raw, layout, R_Index, G_Index, B_Index,
-                              R_Rule, G_Rule, B_Rule, dumpHexBytes)) return 20;
-
-        if (R_Rule.cols != RULE_COLS || G_Rule.cols != RULE_COLS || B_Rule.cols != RULE_COLS)
-            throw std::runtime_error("Rule 欄數必須為 21");
-
-        std::cout << "----------------- Decoded -----------------\n"
-                  << "Index   = " << R_Index.rows << " x " << R_Index.cols << " (x3)\n"
-                  << "R_Rule  valid rows: " << CountNonZeroRows(R_Rule) << "\n"
-                  << "G_Rule  valid rows: " << CountNonZeroRows(G_Rule) << "\n"
-                  << "B_Rule  valid rows: " << CountNonZeroRows(B_Rule) << "\n";
-
-        // Index 的固定屬性只算一次
-        const IndexMeta metaR = BuildIndexMeta(R_Index, RULE_ROWS);
-        const IndexMeta metaG = BuildIndexMeta(G_Index, RULE_ROWS);
-        const IndexMeta metaB = BuildIndexMeta(B_Index, RULE_ROWS);
 
         auto pickIdx = [&](char col) -> const IntTable& {
             return (col == 'R') ? R_Index : (col == 'G') ? G_Index : B_Index;
@@ -1173,17 +1319,19 @@ int main(int argc, char* argv[]) {
 
         // --- 3. 輸出資料夾 / CSV ---
         std::error_code ec;
-        const bool willWriteFiles = saveCsv || alsoBmp || (!fbMode && !serveMode);
+        const bool willWriteFiles = (saveCsv && dataLoaded) || alsoBmp || (!fbMode && !serveMode);
         if (willWriteFiles) {
             fs::create_directories(outFolder, ec);
-            if (ec) {
+            if (ec && !fs::is_directory(outFolder)) {
                 std::cerr << "[ERROR] Cannot create output dir: " << outFolder.string()
                           << " (" << ec.message() << ")\n";
                 return 11;
             }
         }
 
-        if (saveCsv) {
+        if (saveCsv && !dataLoaded) {
+            std::cerr << "[WARN] 純顯示模式沒有補償資料, --save-csv 略過\n";
+        } else if (saveCsv) {
             int rIdxValid = R_Index.rows, gIdxValid = G_Index.rows, bIdxValid = B_Index.rows;
             if (trimIndex) {
                 const int nzMax = std::max({ CountNonZeroRows(R_Index),
@@ -1233,6 +1381,9 @@ int main(int argc, char* argv[]) {
             }
             fb.Clear(0);
 
+            std::vector<fs::path> playlist;
+            std::size_t plPos = 0;
+
             auto doColor = [&](char col, int g) {
                 RenderColorToBGR(g, levels, hSize, vSize,
                                  pickIdx(col), pickRule(col), pickMeta(col), buf, bw, bh);
@@ -1250,9 +1401,34 @@ int main(int argc, char* argv[]) {
                 if (st.ok) printStat(st);
                 return st.ok;
             };
+            // 純顯示: BMP 內容原封不動進 buffer, 不查表、不內插、不過 gamma
+            auto doShow = [&](const fs::path& p) -> bool {
+                InImage in;
+                if (!ReadBMP(p, in)) return false;
+                buf.swap(in.bgr); bw = in.w; bh = in.h;
+                if (fitScreen) FitToScreen(buf, bw, bh, fb.sw, fb.sh);
+                if (bw > fb.sw || bh > fb.sh)
+                    std::cerr << "[WARN] 影像 " << bw << "x" << bh << " 大於螢幕 "
+                              << fb.sw << "x" << fb.sh << ", 超出部分被裁切"
+                              << (fitScreen ? "\n" : " (可加 --fit)\n");
+                fb.Clear(0);        // 小圖蓋大圖時清掉殘影
+                return true;
+            };
 
             if (serveMode) {
-                std::cerr << "[SERVE] R|G|B <gray> / W <gray> / W <r> <g> <b> / I <bmp> / q\n";
+                std::cerr << "[SERVE] R|G|B <gray> / W <gray> / W <r> <g> <b> / I <bmp>"
+                             " / S <bmp|dir> / N / P / q\n";
+                if (!dataLoaded)
+                    std::cerr << "[SERVE] 純顯示模式: 只有 S / N / P 可用\n";
+
+                // 啟動時若已指定 --show, 先顯示第一張
+                if (pureShow) {
+                    if (BuildPlaylist(showPath, playlist) && doShow(playlist[0])) {
+                        plPos = 0;
+                        fb.Blit(buf, bw, bh);
+                    }
+                }
+
                 std::cout << "READY" << std::endl;
                 std::string line;
                 while (std::getline(std::cin, line)) {
@@ -1264,6 +1440,10 @@ int main(int argc, char* argv[]) {
 
                     const auto t0 = std::chrono::steady_clock::now();
                     bool ok = false;
+
+                    if (c == 'W' || c == 'R' || c == 'G' || c == 'B' || c == 'I') {
+                        if (!dataLoaded) { std::cout << "ERR no comp data" << std::endl; continue; }
+                    }
 
                     if (c == 'W') {
                         int a = 0, b = 0, d = 0;
@@ -1281,14 +1461,32 @@ int main(int argc, char* argv[]) {
                             std::cout << "ERR gray" << std::endl; continue;
                         }
                         doColor(c, g); ok = true;
-                    } else if (c == 'I') {
+                    } else if (c == 'I' || c == 'S') {
                         std::string path;
                         std::getline(iss >> std::ws, path);
                         while (!path.empty() && (path.back() == ' ' || path.back() == '\r'
                                               || path.back() == '\t')) path.pop_back();
                         if (path.empty()) { std::cout << "ERR parse" << std::endl; continue; }
-                        InImage in;
-                        ok = ReadBMP(path, in) && doApply(in);
+                        fs::path p = path;
+                        if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
+
+                        if (c == 'I') {
+                            InImage in;
+                            ok = ReadBMP(p, in) && doApply(in);
+                        } else {
+                            if (!BuildPlaylist(p, playlist)) {
+                                std::cout << "ERR path" << std::endl; continue;
+                            }
+                            plPos = 0;
+                            ok = doShow(playlist[plPos]);
+                        }
+                    } else if (c == 'N' || c == 'P') {
+                        if (playlist.empty()) {
+                            std::cout << "ERR no playlist" << std::endl; continue;
+                        }
+                        plPos = (c == 'N') ? (plPos + 1) % playlist.size()
+                                           : (plPos + playlist.size() - 1) % playlist.size();
+                        ok = doShow(playlist[plPos]);
                     } else {
                         std::cout << "ERR cmd" << std::endl; continue;
                     }
@@ -1301,52 +1499,90 @@ int main(int argc, char* argv[]) {
                               << " ms)" << std::endl;
                 }
                 if (ttyfd >= 0) { ioctl(ttyfd, KDSETMODE, KD_TEXT); ::close(ttyfd); }
-            } else {
-                bool ok = false;
-                const auto t0 = std::chrono::steady_clock::now();
-
-                if (!inBmp.empty()) {
-                    InImage in;
-                    ok = ReadBMP(inBmp, in) && doApply(in);
-                    std::snprintf(name, sizeof(name), "%s_comp.bmp",
-                                  inBmp.stem().string().c_str());
-                } else if (oriMode) {
-                    if (!gOR && !gOG && !gOB) std::cerr << "[WARN] --ori 三通道皆 0, 畫面全黑\n";
-                    RenderOriToBGR(gOR, gOG, gOB, hSize, vSize, R_Index, buf, bw, bh);
-                    ok = true;
-                    std::snprintf(name, sizeof(name), "ori_r%03d_g%03d_b%03d.bmp", gOR, gOG, gOB);
-                } else if (wantWhite) {
-                    if (!perChWhite && singleGray <= 0)
-                        std::cerr << "[WARN] White 未指定灰階, 預設 128\n";
-                    ok = doUniform(gWR, gWG, gWB);
-                    whiteName(name, sizeof(name), gWR, gWG, gWB);
-                } else {
-                    const int g = (singleGray > 0) ? singleGray : 128;
-                    if (singleGray <= 0) std::cerr << "[WARN] 未指定 --gray, 預設 128\n";
-                    char col = 'R';
-                    if (colorExplicit) {
-                        const int n = (renderR?1:0) + (renderG?1:0) + (renderB?1:0);
-                        if (n != 1) std::cerr << "[WARN] --fb 請給單一 --color, 改用 R\n";
-                        else col = renderR ? 'R' : (renderG ? 'G' : 'B');
-                    } else std::cerr << "[WARN] 未指定 --color, 預設 R\n";
-                    doColor(col, g); ok = true;
-                    std::snprintf(name, sizeof(name), "%c%03d.bmp", col, g);
-                }
-
-                if (!ok) { fb.Close(); if (ttyfd >= 0) ::close(ttyfd); return 41; }
-
-                fb.Blit(buf, bw, bh);
-                const auto t1 = std::chrono::steady_clock::now();
-                std::printf("[FB] shown in %.2f ms\n",
-                            std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-                if (alsoBmp && WriteBMP24(outFolder / name, bw, bh, buf))
-                    std::cout << "[FB] also wrote " << name << "\n";
-
-                // 單張模式刻意不還原 KD_TEXT, 讓畫面留在螢幕上
-                if (ttyfd >= 0) ::close(ttyfd);
+                fb.Close();
+                return 0;
             }
 
+            // ---- 單次顯示 ----
+            // 純顯示 (單張 / 資料夾輪播)
+            if (pureShow) {
+                if (!BuildPlaylist(showPath, playlist)) {
+                    fb.Close(); if (ttyfd >= 0) ::close(ttyfd); return 42;
+                }
+                bool ok = false;
+                const auto tAll0 = std::chrono::steady_clock::now();
+                for (std::size_t k = 0; k < playlist.size(); ++k) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (!doShow(playlist[k])) { ok = false; break; }
+                    fb.Blit(buf, bw, bh);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    std::printf("[SHOW] (%zu/%zu) %-28s %dx%d  %.2f ms\n",
+                                k + 1, playlist.size(),
+                                playlist[k].filename().string().c_str(), bw, bh,
+                                std::chrono::duration<double, std::milli>(t1 - t0).count());
+                    if (alsoBmp) {
+                        std::snprintf(name, sizeof(name), "%s_show.bmp",
+                                      playlist[k].stem().string().c_str());
+                        if (WriteBMP24(outFolder / name, bw, bh, buf))
+                            std::cout << "[SHOW] also wrote " << name << "\n";
+                    }
+                    ok = true;
+                    if (k + 1 < playlist.size() && showDelayMs > 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(showDelayMs));
+                }
+                const auto tAll1 = std::chrono::steady_clock::now();
+                if (!ok) { fb.Close(); if (ttyfd >= 0) ::close(ttyfd); return 43; }
+                std::printf("[SHOW] done, total %.0f ms\n",
+                            std::chrono::duration<double, std::milli>(tAll1 - tAll0).count());
+                // 刻意不還原 KD_TEXT, 讓最後一張留在螢幕上
+                if (ttyfd >= 0) ::close(ttyfd);
+                fb.Close();
+                return 0;
+            }
+
+            bool ok = false;
+            const auto t0 = std::chrono::steady_clock::now();
+
+            if (!inBmp.empty()) {
+                InImage in;
+                ok = ReadBMP(inBmp, in) && doApply(in);
+                std::snprintf(name, sizeof(name), "%s_comp.bmp",
+                              inBmp.stem().string().c_str());
+            } else if (oriMode) {
+                if (!gOR && !gOG && !gOB) std::cerr << "[WARN] --ori 三通道皆 0, 畫面全黑\n";
+                RenderOriToBGR(gOR, gOG, gOB, hSize, vSize, R_Index, buf, bw, bh);
+                ok = true;
+                std::snprintf(name, sizeof(name), "ori_r%03d_g%03d_b%03d.bmp", gOR, gOG, gOB);
+            } else if (wantWhite) {
+                if (!perChWhite && singleGray <= 0)
+                    std::cerr << "[WARN] White 未指定灰階, 預設 128\n";
+                ok = doUniform(gWR, gWG, gWB);
+                whiteName(name, sizeof(name), gWR, gWG, gWB);
+            } else {
+                const int g = (singleGray > 0) ? singleGray : 128;
+                if (singleGray <= 0) std::cerr << "[WARN] 未指定 --gray, 預設 128\n";
+                char col = 'R';
+                if (colorExplicit) {
+                    const int n = (renderR?1:0) + (renderG?1:0) + (renderB?1:0);
+                    if (n != 1) std::cerr << "[WARN] --fb 請給單一 --color, 改用 R\n";
+                    else col = renderR ? 'R' : (renderG ? 'G' : 'B');
+                } else std::cerr << "[WARN] 未指定 --color, 預設 R\n";
+                doColor(col, g); ok = true;
+                std::snprintf(name, sizeof(name), "%c%03d.bmp", col, g);
+            }
+
+            if (!ok) { fb.Close(); if (ttyfd >= 0) ::close(ttyfd); return 41; }
+
+            fb.Blit(buf, bw, bh);
+            const auto t1 = std::chrono::steady_clock::now();
+            std::printf("[FB] shown in %.2f ms\n",
+                        std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+            if (alsoBmp && WriteBMP24(outFolder / name, bw, bh, buf))
+                std::cout << "[FB] also wrote " << name << "\n";
+
+            // 單張模式刻意不還原 KD_TEXT, 讓畫面留在螢幕上
+            if (ttyfd >= 0) ::close(ttyfd);
             fb.Close();
             return 0;
         }
@@ -1361,6 +1597,23 @@ int main(int argc, char* argv[]) {
                         fname, bw, bh, st.over, 100.0 * st.over / npix, levels[6], st.hiIn);
             return 0;
         };
+
+        // --show 無 --fb: 純顯示無畫面可用, 改成把來源正規化成 24bpp top-down BMP
+        if (pureShow) {
+            std::vector<fs::path> pl;
+            if (!BuildPlaylist(showPath, pl)) return 42;
+            std::cerr << "[SHOW] 未指定 --fb, 改為輸出正規化 24bpp BMP 到 "
+                      << outFolder.string() << "\n";
+            for (const auto& p : pl) {
+                InImage in;
+                if (!ReadBMP(p, in)) return 15;
+                buf.swap(in.bgr); bw = in.w; bh = in.h;
+                std::snprintf(name, sizeof(name), "%s_show.bmp", p.stem().string().c_str());
+                if (!WriteBMP24(outFolder / name, bw, bh, buf)) return 14;
+                std::printf("[Done] %-24s (%dx%d)\n", name, bw, bh);
+            }
+            return 0;
+        }
 
         // --in: 任意影像逐像素補償
         if (!inBmp.empty()) {

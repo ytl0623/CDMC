@@ -1,7 +1,8 @@
 // cdmc_csv_to_bmp.cpp
 //
 //   g++ -O3 -march=native -std=c++17 -fopenmp cdmc_csv_to_bmp.cpp -o cdmc_csv_to_bmp
-//   ./cdmc_csv_to_bmp --pack ./maps.pack --play ../test --vt
+//   ./cdmc_csv_to_bmp --csv-dir ../1036x660/GLcsv --make-pack ./maps.pack
+//   ./cdmc_csv_to_bmp --pack ./maps.pack --play ./test --vt
 //
 // 用法:
 //   ./cdmc_csv_to_bmp --csv-dir ../1036x660/GLcsv --stats
@@ -11,7 +12,7 @@
 //   ./cdmc_csv_to_bmp --pack ./maps.pack --in photo.jpg --out comp.bmp
 //
 //   sudo ./cdmc_csv_to_bmp --pack ./maps.pack --in auo.bmp --fb --vt --also-bmp
-//   sudo ./cdmc_csv_to_bmp --pack ./maps.pack --play /media/demo --loop --vt 2>/tmp/play.log
+//   sudo ./cdmc_csv_to_bmp --pack ./maps.pack --play ./test --loop --vt 2>/tmp/play.log
 //   sudo ./cdmc_csv_to_bmp --pack ./maps.pack --serve --vt
 //       R 128 / G 224 / B 64 / W 128 / C 255 128 0 / I /path/any.mp4 / q
 
