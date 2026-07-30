@@ -1,3 +1,5 @@
+#git rm -r --cached .
+
 ### AL ###
 #Template for AL projects for Dynamics 365 Business Central
 #launch.json folder
@@ -24,3 +26,5 @@ TestResults.xml
 
 *.bmp
 *.pack
+*.csv
+*.mp4
