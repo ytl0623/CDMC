@@ -1,26 +1,23 @@
 // cdmc_bin_to_bmp.cpp
 //
-// 編譯:
 //   g++ -O3 -std=c++17 -fopenmp cdmc_bin_to_bmp.cpp -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,. -o cdmc_bin_to_bmp
-//
-//   若只需要 BMP / 純顯示功能 (不接 FT4222), 可免掉 ft4222 相依:
-//   g++ -O3 -std=c++17 -fopenmp -DNO_FLASH cdmc_bin_to_bmp.cpp -lpthread -o cdmc_bin_to_bmp
 //
 // 輸出 BMP:
 //   ./cdmc_bin_to_bmp test.bin ./out --color all              21 張補償圖
-//   ./cdmc_bin_to_bmp test.bin ./out --color B --gray 192     單張
-//   ./cdmc_bin_to_bmp test.bin ./out --color W --gray 224     白畫面 (線性光合成)
-//   ./cdmc_bin_to_bmp test.bin ./out --in auo.bmp             任意影像逐像素補償
-//   ./cdmc_bin_to_bmp test.bin ./out --ori -r 24 -g 24 -b 24  純色不補償 (校正前基準)
+//   ./cdmc_bin_to_bmp test.bin ./out --color B --gray 192     R/G/B 各自灰階補償圖
+//   ./cdmc_bin_to_bmp test.bin ./out --color W --gray 224     White
+//   ./cdmc_bin_to_bmp test.bin ./out --in ./test/auo.bmp
+//   ./cdmc_bin_to_bmp test.bin ./out --ori -r 24 -g 24 -b 24
 //
 // 直接顯示到螢幕 (framebuffer):
 //   ./cdmc_bin_to_bmp test.bin --fb --color R --gray 224
 //   ./cdmc_bin_to_bmp test.bin --fb --in ./test/auo.bmp
+//   ./cdmc_bin_to_bmp test.bin --fb --in ./test/pattern.mp4
 //
 // 純顯示 BMP (不做色補, 不需要 bin / flash):
-//   ./cdmc_bin_to_bmp --fb --show ./pics/logo.bmp
-//   ./cdmc_bin_to_bmp --fb --dir ./pics --show logo.bmp
-//   ./cdmc_bin_to_bmp --fb --dir ./pics --delay 3000          整個資料夾輪播
+//   ./cdmc_bin_to_bmp --fb --show ./test/logo.bmp
+//   ./cdmc_bin_to_bmp --fb --show ./test/auo.bmp
+//   ./cdmc_bin_to_bmp --fb --dir ./test --delay 3000
 
 #include <algorithm>
 #include <array>
