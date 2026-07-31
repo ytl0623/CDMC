@@ -17,8 +17,8 @@ def calculate_psnr(img1, img2):
     return psnr
 
 def main():
-    dir_bmpout = r"../1036x660"
-    dir_cdmc = r"./out"
+    dir_bmpout = r"./1036x660"
+    dir_cdmc = r"./1036x660/bin"
 
     values = [24, 32, 64, 96, 128, 192, 224]
     colors = ['R', 'G', 'B']
