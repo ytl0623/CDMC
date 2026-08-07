@@ -52,6 +52,8 @@ static const uint8_t CMD_SHOW_ORI   = 0x09;  // 記錄 B_ori + 純色顯示
 
 static const uint8_t CMD_SHOW_BMP   = 0x0A;
 
+static const uint8_t CMD_ENTER_UPDATE = 0x0B;
+
 static const uint8_t EXPECT_VALUE  = 0x01;  // 00~03 的 txBytes[1] 固定 0x01
 
 // Reset 是否真的重開機。
@@ -463,6 +465,16 @@ int main() {
             break;
         }
 
+        case CMD_ENTER_UPDATE:
+        {
+            delay_before_ack();
+            send_ack(fd, frame);          // 先回 ACK,PC 才知道可以切 115200
+            close(fd);
+            // 用 --no-block,避免 systemd 停自己時卡住
+            system("systemctl start --no-block cdmc-recv.service");
+            return 0;                     // 自己退出,Conflicts 也會確保被停
+        }
+                
         default:
             // 不在命令表內：不回 ACK，讓 PC 端能察覺異常
             fprintf(stderr, "[WARN] unknown cmd 0x%02X (no ack)\n", cmd);

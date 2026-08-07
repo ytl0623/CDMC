@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # cdmc_uart_recv.py  —  跑在 NX2:接收更新 → 解壓 → 執行 cdmc.sh
-#   sudo python3 cdmc_uart_recv.py --port /dev/ttyTHS0 --baud 115200
+#   sudo python3 cdmc_uart_recv.py --port /dev/ttyUSB0 --baud 3000000
 
 import serial, struct, zlib, os, io, zipfile, subprocess, argparse
 

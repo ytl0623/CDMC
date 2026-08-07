@@ -57,6 +57,9 @@ extern "C" {
 }
 #endif
 
+#include <poll.h>
+#include <linux/gpio.h>
+
 namespace fs = std::filesystem;
 
 // ============================================================================
@@ -1468,29 +1471,216 @@ static bool LoadForShow(const PlayItem& it, int sw, int sh,
 }
 
 // ============================================================================
-// 按鍵
+// 按鍵 / GPIO 開關
 // ============================================================================
 enum class Act { None, Next, Prev, Quit, Resync };
 
-static Act PumpKeys(RawTty& tty) {
-    const int k = tty.Poll();
-    if (k == 0)   return Act::None;
-    if (k == 'q') return Act::Quit;
-    if (k == 'n') return Act::Next;
-    if (k == 'b') return Act::Prev;
-    if (k == ' ') {                                  // 暫停: 定格在當前畫面
+// ---- 單一 GPIO 輸入線 ----
+struct GpioLine {
+    int  fd    = -1;        // char dev: line handle fd / sysfs: value fd
+    bool sysfs = false;
+    int  num   = -1;
+
+    bool OpenChar(const std::string& chip, int line, bool pullUp) {
+        const int cfd = ::open(chip.c_str(), O_RDONLY);
+        if (cfd < 0) {
+            std::cerr << "[ERROR] open " << chip << ": " << std::strerror(errno)
+                      << " (需要 root)\n";
+            return false;
+        }
+        struct gpiohandle_request req{};
+        req.lineoffsets[0] = static_cast<uint32_t>(line);
+        req.lines = 1;
+        req.flags = GPIOHANDLE_REQUEST_INPUT;
+#ifdef GPIOHANDLE_REQUEST_BIAS_PULL_UP
+        if (pullUp) req.flags |= GPIOHANDLE_REQUEST_BIAS_PULL_UP;
+#endif
+        std::snprintf(req.consumer_label, sizeof(req.consumer_label), "cdmc-btn");
+
+        if (ioctl(cfd, GPIO_GET_LINEHANDLE_IOCTL, &req) < 0) {
+            req.flags = GPIOHANDLE_REQUEST_INPUT;          // 舊 kernel 不支援 bias
+            if (ioctl(cfd, GPIO_GET_LINEHANDLE_IOCTL, &req) < 0) {
+                std::cerr << "[ERROR] GET_LINEHANDLE " << chip << ":" << line
+                          << " -> " << std::strerror(errno)
+                          << " (線可能被其他程式佔用)\n";
+                ::close(cfd); return false;
+            }
+            if (pullUp) std::cerr << "[WARN] kernel 不支援內部上拉, 請外接 10k 到 3.3V\n";
+        }
+        ::close(cfd);
+        fd = req.fd; sysfs = false; num = line;
+        std::printf("[GPIO] %s line %d 已開啟\n", chip.c_str(), line);
+        return true;
+    }
+
+    bool OpenSysfs(int gpio) {
+        char dir[128], path[160];
+        std::snprintf(dir, sizeof(dir), "/sys/class/gpio/gpio%d", gpio);
+        if (!fs::exists(dir)) {
+            std::ofstream ex("/sys/class/gpio/export");
+            if (!ex) { std::cerr << "[ERROR] 無法 export gpio (需要 root)\n"; return false; }
+            ex << gpio; ex.close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        std::snprintf(path, sizeof(path), "%s/direction", dir);
+        { std::ofstream d(path); if (d) d << "in"; }
+        std::snprintf(path, sizeof(path), "%s/value", dir);
+        fd = ::open(path, O_RDONLY);
+        if (fd < 0) { std::cerr << "[ERROR] open " << path << ": "
+                                << std::strerror(errno) << "\n"; return false; }
+        sysfs = true; num = gpio;
+        std::printf("[GPIO] sysfs gpio%d 已開啟\n", gpio);
+        return true;
+    }
+
+    int Get() const {
+        if (fd < 0) return -1;
+        if (sysfs) {
+            char c;
+            if (::pread(fd, &c, 1, 0) != 1) return -1;
+            return (c == '0') ? 0 : 1;
+        }
+        struct gpiohandle_data d{};
+        if (ioctl(fd, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &d) < 0) return -1;
+        return d.values[0];
+    }
+    void Close() { if (fd >= 0) { ::close(fd); fd = -1; } }
+    ~GpioLine() { Close(); }
+};
+
+// ---- 設定 ----
+struct ButtonCfg {
+    std::string chip = "/dev/gpiochip0";
+    bool   sysfs = false;
+    bool   activeLow = true;       // 開關接 GND, 內部上拉 -> 按下為 0
+    bool   toggle = false;         // 撥動開關: 任一狀態變化都算一次
+    bool   pullUp = true;
+    double debounceMs = 30.0;
+    double holdQuitMs = 0.0;       // next 鍵長按幾 ms 視為離開 (0 = 關閉)
+    int    nextLine = -1, prevLine = -1, quitLine = -1;
+};
+
+// ---- 去彈跳 ----
+struct Button {
+    GpioLine line;
+    bool enabled = false;
+    int  stable = -1, sample = -1;
+    Clock_::time_point tSample{}, tPress{};
+    bool pressed = false, holdFired = false;
+
+    // 0 = 無事件, 1 = 觸發, 2 = 長按
+    int Poll(const ButtonCfg& c) {
+        if (!enabled) return 0;
+        const int v = line.Get();
+        if (v < 0) return 0;
+        const auto now = Clock_::now();
+        if (v != sample) { sample = v; tSample = now; }
+
+        int ev = 0;
+        if (sample != stable &&
+            std::chrono::duration<double, std::milli>(now - tSample).count() >= c.debounceMs) {
+            const int prev = stable;
+            stable = sample;
+            const bool active = c.activeLow ? (stable == 0) : (stable == 1);
+            if (prev < 0)        ev = 0;          // 首次取樣, 不觸發
+            else if (c.toggle)   ev = 1;          // 撥動開關: 每次撥都換
+            else if (active)     ev = 1;          // 按鈕: 只在按下瞬間
+            pressed = active; tPress = now; holdFired = false;
+        }
+        if (!c.toggle && c.holdQuitMs > 0 && pressed && !holdFired &&
+            std::chrono::duration<double, std::milli>(now - tPress).count() >= c.holdQuitMs) {
+            holdFired = true; return 2;
+        }
+        return ev;
+    }
+};
+
+struct ButtonSet {
+    ButtonCfg c;
+    Button next, prev, quit;
+    bool any = false;
+
+    bool Init(const ButtonCfg& cfg) {
+        c = cfg;
+        auto open1 = [&](Button& b, int line, const char* tag) {
+            if (line < 0) return;
+            const bool ok = c.sysfs ? b.line.OpenSysfs(line)
+                                    : b.line.OpenChar(c.chip, line, c.pullUp);
+            if (!ok) { std::cerr << "[WARN] " << tag << " 按鍵開啟失敗, 略過\n"; return; }
+            b.enabled = true; any = true;
+        };
+        open1(next, c.nextLine, "next");
+        open1(prev, c.prevLine, "prev");
+        open1(quit, c.quitLine, "quit");
+        if (any)
+            std::printf("[GPIO] mode=%s  active=%s  debounce=%.0f ms%s\n",
+                        c.toggle ? "toggle(撥動)" : "edge(按下)",
+                        c.activeLow ? "LOW" : "HIGH", c.debounceMs,
+                        c.holdQuitMs > 0 ? "  長按=離開" : "");
+        return any;
+    }
+
+    Act Poll() {
+        if (!any) return Act::None;
+        const int q = quit.Poll(c);
+        if (q) return Act::Quit;
+        const int p = prev.Poll(c);
+        if (p) return Act::Prev;
+        const int n = next.Poll(c);
+        if (n == 2) return Act::Quit;              // 長按
+        if (n == 1) return Act::Next;
+        return Act::None;
+    }
+};
+
+static bool ParseBtnSpec(const std::string& s, ButtonCfg& c, int& line) {
+    const size_t k = s.find(':');
+    if (k == std::string::npos) { line = std::atoi(s.c_str()); return line >= 0; }
+    std::string chip = s.substr(0, k);
+    line = std::atoi(s.c_str() + k + 1);
+    if (chip.find('/') == std::string::npos)
+        chip = (chip.rfind("gpiochip", 0) == 0) ? ("/dev/" + chip)
+                                                : ("/dev/gpiochip" + chip);
+    c.chip = chip;
+    return line >= 0;
+}
+
+// 等待事件; timeoutMs <= 0 = 無限等 (純手動切換)
+static Act WaitEvent(RawTty& tty, ButtonSet& btn, double timeoutMs) {
+    const auto t0 = Clock_::now();
+    for (;;) {
+        if (g_stop) return Act::Quit;
+        const Act a = PumpKeys(tty, btn);
+        if (a == Act::Resync) continue;
+        if (a != Act::None)   return a;
+        if (timeoutMs > 0 && MsSince(t0) >= timeoutMs) return Act::Next;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+// 非阻塞讀 stdin 行 (--serve 用, 讓 GPIO 能同時被輪詢)
+struct LineReader {
+    std::string pending;
+    int Get(std::string& out, int timeoutMs) {      // 1=有一行 0=無 -1=EOF
         for (;;) {
-            if (g_stop) return Act::Quit;
-            const int k2 = tty.Poll();
-            if (k2 == ' ') return Act::Resync;
-            if (k2 == 'q') return Act::Quit;
-            if (k2 == 'n') return Act::Next;
-            if (k2 == 'b') return Act::Prev;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const size_t nl = pending.find('\n');
+            if (nl != std::string::npos) {
+                out = pending.substr(0, nl);
+                pending.erase(0, nl + 1);
+                if (!out.empty() && out.back() == '\r') out.pop_back();
+                return 1;
+            }
+            struct pollfd pf{ STDIN_FILENO, POLLIN, 0 };
+            const int r = ::poll(&pf, 1, timeoutMs);
+            if (r <= 0) return 0;
+            char b[512];
+            const ssize_t k = ::read(STDIN_FILENO, b, sizeof(b));
+            if (k == 0) return -1;
+            if (k < 0)  return (errno == EINTR) ? 0 : -1;
+            pending.append(b, static_cast<size_t>(k));
         }
     }
-    return Act::None;
-}
+};
 
 // ============================================================================
 // 設定
