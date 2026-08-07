@@ -29,7 +29,7 @@ if [ -n "${CDMC_IN_VT:-}" ]; then
     echo
     sleep 1
 
-    ./cdmc --pack "$PACK" --play "$PLAY_DIR" --loop --vt $EXTRA_OPTS 2>>"$LOG"
+    ./cdmc --pack "$PACK" --play "$PLAY_DIR" --vt $EXTRA_OPTS 2>>"$LOG"
     rc=$?
     echo "[$(date +%T)] cdmc 結束, rc=$rc" >>"$LOG"
 
@@ -56,5 +56,4 @@ command -v ffmpeg >/dev/null || { echo "[ERR] 需要 ffmpeg：apt install ffmpeg
 command -v openvt >/dev/null || { echo "[ERR] 需要 openvt：apt install kbd"; exit 1; }
 
 exec env CDMC_IN_VT=1 openvt -s -w -- "$0"
-
 
