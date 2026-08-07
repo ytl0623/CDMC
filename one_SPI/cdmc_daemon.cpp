@@ -468,11 +468,11 @@ int main() {
         case CMD_ENTER_UPDATE:
         {
             delay_before_ack();
-            send_ack(fd, frame);          // 先回 ACK,PC 才知道可以切 115200
+            send_ack(fd, frame);
             close(fd);
             // 用 --no-block,避免 systemd 停自己時卡住
             system("systemctl start --no-block cdmc-recv.service");
-            return 0;                     // 自己退出,Conflicts 也會確保被停
+            return 0;
         }
                 
         default:

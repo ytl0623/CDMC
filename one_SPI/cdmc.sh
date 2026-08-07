@@ -88,7 +88,7 @@ systemctl enable "${SERVICE_NAME}" 2>/dev/null || true
 # 8) 重啟 service 套用新的 daemon
 echo
 echo "[8/8] restart ${SERVICE_NAME} ..."
-systemctl restart "${SERVICE_NAME}"
+systemctl restart --no-block "${SERVICE_NAME}"
 sleep 1
 
 # ─── 結果檢查 ─────────────────────────────────────────────
