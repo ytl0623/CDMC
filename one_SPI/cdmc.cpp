@@ -3,6 +3,7 @@
 //     plane  表 : --csv-dir <dir>  /  --pack <file>       (63 x rows x cols float)
 //     cluster表 : --bin <file>     /  --flash             (14-bit Index + 16384x21 Rule)
 //
+//   DG : 輸入灰階重映射, 每通道獨立 256 筆 (共 768), 作用在 Blend 之前
 //
 //   g++ -O3 -march=native -std=c++17 -fopenmp cdmc.cpp -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,. -o cdmc
 //
@@ -10,6 +11,7 @@
 //   ./cdmc --pack ./maps.pack --color all ./1036x660/csv
 //   ./cdmc --bin  ./test.bin --color all ./1036x660/bin
 //   ./cdmc --bin  ./test.bin --in ./test/auo.bmp --out comp.bmp
+//   ./cdmc --bin  ./test.bin --dg ./dg.txt --in auo.bmp --out comp.bmp
 //
 //   sudo ./cdmc --pack ./maps.pack --play ./test --loop --vt
 //   sudo ./cdmc --flash --serve --vt
@@ -34,6 +36,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -110,6 +113,10 @@ inline uint8_t Quant(float v, RoundMode rm) {
     return static_cast<uint8_t>(i);
 }
 
+static inline uint8_t Clamp8i(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
 // ============================================================================
 // 中斷訊號
 // ============================================================================
@@ -152,8 +159,320 @@ static Blend PickBlend(int gray) {
     return bl;
 }
 
-static Blend g_blend[256];
-static void InitBlendLut() { for (int i = 0; i < 256; ++i) g_blend[i] = PickBlend(i); }
+// ---- DG CSV/TXT 解析輔助 ----
+// 分隔符: 逗號 / 分號 / 冒號 / TAB / 空白
+static void DgSplit(const std::string& in, std::vector<std::string>& out) {
+    out.clear();
+    std::string cur;
+    for (char c : in) {
+        if (c == ',' || c == ';' || c == ':' || c == '\t' || c == ' ' || c == '\r') {
+            if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        } else cur.push_back(c);
+    }
+    if (!cur.empty()) out.push_back(cur);
+}
+
+static bool DgIsNumber(const std::string& s) {
+    if (s.empty()) return false;
+    char* e = nullptr;
+    std::strtod(s.c_str(), &e);
+    return e != s.c_str() && *e == '\0';
+}
+
+// 表頭欄位對應
+struct DgCols {
+    int src = -1, r = -1, g = -1, b = -1, v = -1, ncol = 0;
+    bool Ok() const { return src >= 0 && ((r >= 0 && g >= 0 && b >= 0) || v >= 0); }
+    int  MaxIdx() const { return std::max(std::max(src, v), std::max(std::max(r, g), b)); }
+};
+
+static bool DgParseHeader(const std::vector<std::string>& tok, DgCols& c) {
+    c = DgCols{};
+    c.ncol = static_cast<int>(tok.size());
+    for (int i = 0; i < c.ncol; ++i) {
+        std::string t;
+        for (char ch : tok[i])
+            if (std::isalnum((unsigned char)ch))
+                t.push_back(static_cast<char>(std::toupper((unsigned char)ch)));
+        if (t == "GL"   || t == "IN"   || t == "INPUT" || t == "GRAY" ||
+            t == "GREY" || t == "LEVEL"|| t == "SRC"   || t == "CODE" || t == "X")
+            c.src = i;
+        else if (t == "R" || t == "RED"   || t == "DSTR" || t == "OUTR") c.r = i;
+        else if (t == "G" || t == "GREEN" || t == "DSTG" || t == "OUTG") c.g = i;
+        else if (t == "B" || t == "BLUE"  || t == "DSTB" || t == "OUTB") c.b = i;
+        else if (t == "V" || t == "VAL"   || t == "VALUE"||
+                 t == "DST" || t == "OUT" || t == "Y")                   c.v = i;
+    }
+    return c.Ok();
+}
+
+// ============================================================================
+// DG — 輸入灰階一對一重映射 (0..255 -> 0..255), 每通道獨立, 共 3 x 256 = 768 筆
+//
+//   作用位置: gray --DG--> PickBlend --> Contrib3
+//   套用範圍: --in / --uniform / --white / --color / --play / serve 的 R G B W C I
+//   不套用  : --ori (校正前基準畫面) / --show (純顯示) / --make-pack (存原始 plane)
+// ============================================================================
+struct DgLut {
+    uint8_t     map[3][256];
+    bool        active[3] = { false, false, false };
+    bool        any = false;
+    std::string source = "identity";
+
+    DgLut() { Identity(); }
+
+    void Identity() {
+        for (int s = 0; s < 3; ++s) {
+            for (int i = 0; i < 256; ++i) map[s][i] = static_cast<uint8_t>(i);
+            active[s] = false;
+        }
+        any = false; source = "identity";
+    }
+
+    // 熱路徑: ch = 0/1/2 (R/G/B)
+    inline int At(int ch, int v) const { return map[ch][v & 0xFF]; }
+
+    // ---- 對單一通道寫入 anchor; interp = 未指定的點是否線性內插 ----
+    void ApplyAnchors(int ch, std::vector<std::pair<int, int>> a, bool interp) {
+        std::sort(a.begin(), a.end());
+        a.erase(std::unique(a.begin(), a.end(),
+                [](const std::pair<int,int>& x, const std::pair<int,int>& y) {
+                    return x.first == y.first; }), a.end());
+        if (a.empty()) return;
+
+        for (const auto& kv : a) map[ch][kv.first] = Clamp8i(kv.second);
+        if (!interp) return;
+
+        for (size_t k = 0; k + 1 < a.size(); ++k) {
+            const int x0 = a[k].first,     y0 = a[k].second;
+            const int x1 = a[k + 1].first, y1 = a[k + 1].second;
+            for (int x = x0 + 1; x < x1; ++x) {
+                const double t = double(x - x0) / double(x1 - x0);
+                map[ch][x] = Clamp8i(static_cast<int>(std::lround(y0 + (y1 - y0) * t)));
+            }
+        }
+        // 兩端外側: 沿用最近錨點的位移量
+        const int d0 = a.front().second - a.front().first;
+        for (int x = 0; x < a.front().first; ++x) map[ch][x] = Clamp8i(x + d0);
+        const int d1 = a.back().second - a.back().first;
+        for (int x = a.back().first + 1; x < 256; ++x) map[ch][x] = Clamp8i(x + d1);
+    }
+
+    void Finish(const std::string& src) {
+        any = false;
+        for (int s = 0; s < 3; ++s) {
+            active[s] = false;
+            for (int i = 0; i < 256; ++i)
+                if (map[s][i] != i) { active[s] = true; break; }
+            any = any || active[s];
+        }
+        source = src;
+
+        std::printf("[DG] %s   R=%s  G=%s  B=%s\n", src.c_str(),
+                    active[0] ? "on" : "id",
+                    active[1] ? "on" : "id",
+                    active[2] ? "on" : "id");
+        for (int s = 0; s < 3; ++s) {
+            if (!active[s]) continue;
+            int nonMono = 0, clipHi = 0, clipLo = 0;
+            for (int i = 1; i < 256; ++i) if (map[s][i] <  map[s][i - 1]) ++nonMono;
+            for (int i = 0; i < 255; ++i) if (map[s][i] == 255) ++clipHi;
+            for (int i = 1; i < 256; ++i) if (map[s][i] == 0)   ++clipLo;
+            std::printf("[DG]   %c: 0->%u  24->%u  128->%u  224->%u  255->%u\n",
+                        CH_TAG[s], map[s][0], map[s][24], map[s][128],
+                        map[s][224], map[s][255]);
+            if (nonMono)
+                std::cerr << "[WARN] DG " << CH_TAG[s] << " 非單調遞增 (" << nonMono
+                          << " 處), 影像可能出現反轉或色帶\n";
+            if (clipHi)
+                std::cerr << "[WARN] DG " << CH_TAG[s] << " 有 " << clipHi
+                          << " 個輸入被壓到 255, 高階失去層次\n";
+            if (clipLo)
+                std::cerr << "[WARN] DG " << CH_TAG[s] << " 有 " << clipLo
+                          << " 個非零輸入被壓到 0, 暗部失去層次\n";
+        }
+    }
+
+    // ---- inline: "1:2,192:193,200:202"; chMask bit0=R bit1=G bit2=B ----
+    bool LoadInline(const std::string& s, int chMask, bool interp) {
+        std::string t = s;
+        for (auto& c : t) if (c == ',' || c == ';' || c == ':' || c == '\t') c = ' ';
+        std::istringstream iss(t);
+        std::vector<std::pair<int, int>> a;
+        int x, y;
+        while (iss >> x) {
+            if (!(iss >> y)) { std::cerr << "[ERROR] --dg-map: 數值須成對\n"; return false; }
+            if (x < 0 || x > 255) {
+                std::cerr << "[ERROR] --dg-map: 來源 " << x << " 超出 0..255\n"; return false; }
+            a.emplace_back(x, y);
+        }
+        if (a.empty()) { std::cerr << "[ERROR] --dg-map: 沒有解析到任何對應\n"; return false; }
+        for (int s = 0; s < 3; ++s)
+            if (chMask & (1 << s)) ApplyAnchors(s, a, interp);
+        Finish(source == "identity" ? "inline" : source + " +inline");
+        return true;
+    }
+
+    // ---- 檔案 (.csv / .txt) ----
+    //   有表頭 : GL,R,G,B  或  GL,V  (欄位順序依表頭決定, 大小寫不拘)
+    //   無表頭 : 4 欄/行 = src dstR dstG dstB
+    //            2 欄/行 = src dst (三通道共用)
+    //            768 值  = R256 + G256 + B256 完整表
+    //            256 值  = 三通道共用完整表
+    //   支援 # 與 // 註解、UTF-8 BOM、CRLF
+    bool LoadFile(const fs::path& p, bool interp) {
+        std::ifstream ifs(p);
+        if (!ifs) { std::cerr << "[ERROR] cannot open DG file " << p.string() << "\n"; return false; }
+
+        DgCols col;
+        bool   haveHeader = false;
+        std::vector<std::vector<int>> rows;
+        std::vector<std::string> tok;
+        std::string ln;
+        int lineNo = 0, badLines = 0;
+        bool firstLine = true;
+
+        while (std::getline(ifs, ln)) {
+            ++lineNo;
+            if (firstLine) {                                  // 去 UTF-8 BOM
+                if (ln.size() >= 3 && (unsigned char)ln[0] == 0xEF &&
+                    (unsigned char)ln[1] == 0xBB && (unsigned char)ln[2] == 0xBF)
+                    ln.erase(0, 3);
+                firstLine = false;
+            }
+            const size_t h  = ln.find('#');   if (h  != std::string::npos) ln.erase(h);
+            const size_t c2 = ln.find("//");  if (c2 != std::string::npos) ln.erase(c2);
+
+            DgSplit(ln, tok);
+            if (tok.empty()) continue;
+
+            bool numeric = true;
+            for (const auto& t : tok) if (!DgIsNumber(t)) { numeric = false; break; }
+
+            if (!numeric) {
+                if (!haveHeader && rows.empty() && DgParseHeader(tok, col)) {
+                    haveHeader = true;
+                    if (col.v >= 0 && col.r < 0)
+                        std::printf("[DG] CSV 表頭: 第 %d 欄=GL, 第 %d 欄=共用值\n",
+                                    col.src, col.v);
+                    else
+                        std::printf("[DG] CSV 表頭: 第 %d 欄=GL, R=%d G=%d B=%d\n",
+                                    col.src, col.r, col.g, col.b);
+                } else if (++badLines <= 5) {
+                    std::cerr << "[WARN] DG 第 " << lineNo << " 行無法解析, 略過\n";
+                }
+                continue;
+            }
+
+            std::vector<int> v;
+            v.reserve(tok.size());
+            for (const auto& t : tok)
+                v.push_back(static_cast<int>(std::lround(std::strtod(t.c_str(), nullptr))));
+            rows.push_back(std::move(v));
+        }
+        if (badLines > 5)
+            std::cerr << "[WARN] DG 另有 " << (badLines - 5) << " 行無法解析\n";
+        if (rows.empty()) { std::cerr << "[ERROR] DG 檔沒有資料列\n"; return false; }
+
+        Identity();
+        std::vector<std::pair<int, int>> a[3];
+        std::vector<uint8_t> seen(256, 0);
+        int dup = 0;
+
+        auto push = [&](int src, int dr, int dg, int db) -> bool {
+            if (src < 0 || src > 255) {
+                std::cerr << "[ERROR] DG 來源 " << src << " 超出 0..255\n"; return false; }
+            if (seen[src]) ++dup;
+            seen[src] = 1;
+            a[0].emplace_back(src, dr);
+            a[1].emplace_back(src, dg);
+            a[2].emplace_back(src, db);
+            return true;
+        };
+
+        if (haveHeader) {
+            const int need = col.MaxIdx() + 1;
+            for (size_t k = 0; k < rows.size(); ++k) {
+                const auto& v = rows[k];
+                if (static_cast<int>(v.size()) < need) {
+                    std::cerr << "[ERROR] DG 資料列 " << (k + 1) << " 只有 " << v.size()
+                              << " 欄, 表頭需要 " << need << " 欄\n";
+                    return false;
+                }
+                const int s = v[col.src];
+                if (col.v >= 0 && col.r < 0) { if (!push(s, v[col.v], v[col.v], v[col.v])) return false; }
+                else                         { if (!push(s, v[col.r], v[col.g], v[col.b])) return false; }
+            }
+        } else {
+            bool all4 = true, all2 = true;
+            for (const auto& v : rows) {
+                if (v.size() != 4) all4 = false;
+                if (v.size() != 2) all2 = false;
+            }
+            if (all4) {
+                for (const auto& v : rows) if (!push(v[0], v[1], v[2], v[3])) return false;
+            } else if (all2) {
+                std::cerr << "[NOTE] DG 為 2 欄格式, 三通道共用同一條曲線\n";
+                for (const auto& v : rows) if (!push(v[0], v[1], v[1], v[1])) return false;
+            } else {
+                std::vector<int> flat;
+                for (const auto& v : rows) flat.insert(flat.end(), v.begin(), v.end());
+                if (flat.size() == 768) {
+                    for (int s = 0; s < 3; ++s)
+                        for (int i = 0; i < 256; ++i) map[s][i] = Clamp8i(flat[s * 256 + i]);
+                    std::printf("[DG] 完整表 768 值 (R256 + G256 + B256)\n");
+                    Finish(p.filename().string());
+                    return true;
+                }
+                if (flat.size() == 256) {
+                    std::cerr << "[NOTE] DG 為 256 值, 三通道共用\n";
+                    for (int s = 0; s < 3; ++s)
+                        for (int i = 0; i < 256; ++i) map[s][i] = Clamp8i(flat[i]);
+                    Finish(p.filename().string());
+                    return true;
+                }
+                std::cerr << "[ERROR] DG 格式無法辨識: 需要表頭 GL,R,G,B, 或每行 4 欄 / 2 欄, "
+                             "或共 768 (256) 個值; 實際 " << rows.size()
+                          << " 列 / " << flat.size() << " 值\n";
+                return false;
+            }
+        }
+
+        if (dup) std::cerr << "[WARN] DG 有 " << dup << " 個重複的 GL, 後者覆蓋前者\n";
+
+        int cover = 0;
+        for (int i = 0; i < 256; ++i) if (seen[i]) ++cover;
+        if (cover == 256) {
+            std::printf("[DG] %d 列, 0..255 全數指定 (完整表, --dg-fill 無作用)\n", cover);
+        } else {
+            std::printf("[DG] %d 列, 覆蓋 %d/256 階 (%s)\n",
+                        static_cast<int>(rows.size()), cover,
+                        interp ? "其餘線性內插" : "其餘維持原值");
+        }
+
+        for (int s = 0; s < 3; ++s) ApplyAnchors(s, std::move(a[s]), interp);
+        Finish(p.filename().string());
+        return true;
+    }
+
+    void Dump() const {
+        std::printf("--- DG table (%s) ---\n", source.c_str());
+        std::printf("%4s %5s %5s %5s\n", "in", "R", "G", "B");
+        for (int i = 0; i < 256; ++i)
+            std::printf("%4d %5u %5u %5u\n", i, map[0][i], map[1][i], map[2][i]);
+    }
+};
+
+static DgLut g_dg;
+
+// g_blend[ch][gray] 已含該通道的 DG, 等同 PickBlend(DG_ch(gray))
+static Blend g_blend[3][256];
+
+static void InitBlendLut() {
+    for (int s = 0; s < 3; ++s)
+        for (int i = 0; i < 256; ++i) g_blend[s][i] = PickBlend(g_dg.At(s, i));
+}
+static inline const Blend& BlendOf(int ch, int gray) { return g_blend[ch][gray & 0xFF]; }
 
 // ============================================================================
 // Gamma — 線性光合成
@@ -382,7 +701,7 @@ static void FitToScreen(std::vector<uint8_t>& buf, int& w, int& h, int sw, int s
     w = nw; h = nh;
 }
 
-// 整數倍最近鄰放大 (取代舊版的 hSize / vSize)
+// 整數倍最近鄰放大
 static void ZoomIntBGR(std::vector<uint8_t>& buf, int& w, int& h, int z) {
     if (z <= 1 || w <= 0 || h <= 0) return;
     const int nw = w * z, nh = h * z;
@@ -947,8 +1266,9 @@ struct ClusterSource {
         }
     }
 
+    // gray 會先過該通道的 DG (BlendOf 內含)
     ContribCache MakeCache(int src, int gray) const {
-        const Blend bl = PickBlend(gray);
+        const Blend bl = BlendOf(src, gray);
         const IndexMeta& m = meta[src];
         ContribCache cc;
         cc.maxId = m.maxId;
@@ -1133,7 +1453,7 @@ static bool ReadFlashViaFt4222(std::vector<uint8_t>& outBuf, size_t readBytes,
 #endif
 
 // ============================================================================
-// 渲染 — 對兩種來源共用
+// 渲染 — 對兩種來源共用 (灰階一律先過 DG)
 // ============================================================================
 struct RenderStat { size_t over = 0, under = 0; };
 struct ApplyStat  { size_t over = 0, hiIn = 0; bool ok = false; };
@@ -1142,7 +1462,7 @@ struct ApplyStat  { size_t over = 0, hiIn = 0; bool ok = false; };
 template <class Src>
 static RenderStat RenderChannel(const Src& S, int gray, int src,
                                 RoundMode rm, std::vector<uint8_t>& out) {
-    const Blend bl = PickBlend(gray);
+    const Blend bl = BlendOf(src, gray);            // <-- DG
     out.resize(S.npix * 3);
     size_t over = 0, under = 0;
 
@@ -1165,7 +1485,7 @@ static RenderStat RenderChannel(const Src& S, int gray, int src,
     return { over, under };
 }
 
-// cluster 專用快速路徑: 每個 cluster 只算一次, 再逐 pixel 查表
+// cluster 專用快速路徑: 每個 cluster 只算一次, 再逐 pixel 查表 (MakeCache 內含 DG)
 static RenderStat RenderChannel(const ClusterSource& S, int gray, int src,
                                 RoundMode rm, std::vector<uint8_t>& out) {
     const ContribCache cc = S.MakeCache(src, gray);
@@ -1191,7 +1511,7 @@ static RenderStat RenderChannel(const ClusterSource& S, int gray, int src,
     return { over, under };
 }
 
-// 逐像素補償: 三來源在線性光空間相加
+// 逐像素補償: R/G/B 各自過 DG -> Blend -> Contrib3, 三來源在線性光空間相加
 template <class Src>
 static ApplyStat ApplyImage(const Src& S, const InImage& in, const GammaLut& gl,
                             RoundMode rm, std::vector<uint8_t>& out) {
@@ -1219,11 +1539,13 @@ static ApplyStat ApplyImage(const Src& S, const InImage& in, const GammaLut& gl,
             const int tb = in.bgr[o + 0];
             const int tg = in.bgr[o + 1];
             const int tr = in.bgr[o + 2];
-            if (tr > topLv || tg > topLv || tb > topLv) ++hiIn;
+            // 外插與否要看 DG 之後的值
+            if (g_dg.At(0, tr) > topLv || g_dg.At(1, tg) > topLv ||
+                g_dg.At(2, tb) > topLv) ++hiIn;
 
-            S.Contrib3(p, 0, g_blend[tr], cr);
-            S.Contrib3(p, 1, g_blend[tg], cg);
-            S.Contrib3(p, 2, g_blend[tb], cb);
+            S.Contrib3(p, 0, g_blend[0][tr], cr);   // <-- DG 已摺進 g_blend
+            S.Contrib3(p, 1, g_blend[1][tg], cg);
+            S.Contrib3(p, 2, g_blend[2][tb], cb);
 
             for (int d = 0; d < 3; ++d) ov[d] = gl.Add3(cr[d], cg[d], cb[d]);
             if (ov[0] > 255.f || ov[1] > 255.f || ov[2] > 255.f) ++over;
@@ -1275,12 +1597,13 @@ static ApplyStat RenderUniform(const ClusterSource& S, int r, int g, int b,
     }
     ApplyStat st;
     st.over = over;
-    st.hiIn = (r > topLv || g > topLv || b > topLv) ? S.npix : 0;
+    st.hiIn = (g_dg.At(0, r) > topLv || g_dg.At(1, g) > topLv ||
+               g_dg.At(2, b) > topLv) ? S.npix : 0;
     st.ok = true;
     return st;
 }
 
-// 純色填滿, 完全不補償 (校正前基準畫面, 舊 --ori)
+// 純色填滿, 完全不補償, 也不過 DG (校正前基準畫面)
 static void RenderOri(int rows, int cols, int r, int g, int b,
                       std::vector<uint8_t>& out) {
     InImage img;
@@ -1341,14 +1664,19 @@ static void Probe(const Src& S, int row, int col, int gray, RoundMode rm) {
     }
     if (gray <= 0) return;
 
-    const Blend bl = PickBlend(gray);
-    std::printf("\ngray=%d -> lerp(GL%s, GL%s, t=%.6f)%s\n", gray,
-                GL_TAG[bl.a], GL_TAG[bl.b], bl.t,
-                bl.fromZero ? "   [由 0 拉線]" : (bl.t > 1.0f ? "   [外插]" : ""));
-    float v[3];
+    // 三通道的 DG 可能不同, 因此逐通道各印一次
     for (int s = 0; s < 3; ++s) {
+        const int   dv = g_dg.At(s, gray);
+        const Blend bl = BlendOf(s, gray);
+        std::printf("\n%c: gray=%d", CH_TAG[s], gray);
+        if (dv != gray) std::printf("  --DG-->  %d", dv);
+        std::printf("   -> lerp(GL%s, GL%s, t=%.6f)%s\n",
+                    GL_TAG[bl.a], GL_TAG[bl.b], bl.t,
+                    bl.fromZero ? "   [由 0 拉線]"
+                                : (bl.t > 1.0f ? "   [外插]" : ""));
+        float v[3];
         S.Contrib3(p, s, bl, v);
-        std::printf("  %c%03d.bmp :", CH_TAG[s], gray);
+        std::printf("   %c%03d.bmp :", CH_TAG[s], gray);
         for (int d = 0; d < 3; ++d)
             std::printf("  %c=%10.5f ->%4u", CH_TAG[d], v[d], Quant(v[d], rm));
         std::printf("\n");
@@ -1363,7 +1691,7 @@ static void ProbeExtra(const ClusterSource& S, int row, int col) {
 }
 static void ProbeExtra(const PlaneSource&, int, int) {}
 
-// 把 cluster 表展開成 63 張 plane, 供 --make-pack 做交叉驗證
+// 把 cluster 表展開成 63 張 plane, 供 --make-pack 做交叉驗證 (與 DG 無關)
 static bool ExpandToPlaneSource(const ClusterSource& C, PlaneSource& M) {
     M.rows = C.rows; M.cols = C.cols; M.npix = C.npix;
     const size_t total = M.npix * PLANE_COUNT;
@@ -1448,7 +1776,7 @@ static bool BuildShowList(const fs::path& p, std::vector<PlayItem>& out) {
 }
 
 // ============================================================================
-// 純顯示: BMP 原生載入, 像素原值送到 framebuffer (不查表 / 不內插 / 不過 gamma)
+// 純顯示: BMP 原生載入, 像素原值送到 framebuffer (不查 DG / 不查表 / 不過 gamma)
 // ============================================================================
 static bool LoadForShow(const PlayItem& it, int sw, int sh,
                         std::vector<uint8_t>& buf, int& w, int& h) {
@@ -1645,12 +1973,44 @@ static bool ParseBtnSpec(const std::string& s, ButtonCfg& c, int& line) {
     return line >= 0;
 }
 
+// ---- 鍵盤 + GPIO 統一輪詢 ----
+//   n = 下一個, b/p = 上一個, space = 暫停/繼續, q/ESC = 離開
+//   回傳 Resync 代表「時間基準需要重設」(暫停結束)
+static Act PumpKeys(RawTty& tty, ButtonSet* btn) {
+    if (btn) { const Act a = btn->Poll(); if (a != Act::None) return a; }
+
+    const int k = tty.Poll();
+    switch (k) {
+    case 'q': case 'Q': case 27:  return Act::Quit;
+    case 'n': case 'N':           return Act::Next;
+    case 'b': case 'B':
+    case 'p': case 'P':           return Act::Prev;
+    case ' ': {
+        std::printf("[PAUSE] 任意鍵繼續, q 離開\n"); std::fflush(stdout);
+        while (!g_stop) {
+            const int c = tty.Poll();
+            if (c == 'q' || c == 'Q' || c == 27) return Act::Quit;
+            if (c != 0) break;
+            if (btn) {
+                const Act a = btn->Poll();
+                if (a == Act::Quit) return Act::Quit;
+                if (a != Act::None) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return Act::Resync;
+    }
+    default: return Act::None;
+    }
+}
+static inline Act PumpKeys(RawTty& tty) { return PumpKeys(tty, nullptr); }
+
 // 等待事件; timeoutMs <= 0 = 無限等 (純手動切換)
 static Act WaitEvent(RawTty& tty, ButtonSet& btn, double timeoutMs) {
     const auto t0 = Clock_::now();
     for (;;) {
         if (g_stop) return Act::Quit;
-        const Act a = PumpKeys(tty, btn);
+        const Act a = PumpKeys(tty, &btn);
         if (a == Act::Resync) continue;
         if (a != Act::None)   return a;
         if (timeoutMs > 0 && MsSince(t0) >= timeoutMs) return Act::Next;
@@ -1719,6 +2079,12 @@ struct Config {
     RoundMode rmode = RoundMode::Trunc;
     ClampWhen cwhen = ClampWhen::Out;
 
+    // DG
+    fs::path    dgFile;
+    std::string dgInline, dgInlineR, dgInlineG, dgInlineB;
+    bool        dgInterp = false;
+    bool        dgDump   = false;
+
     // 診斷
     bool doStats = false;
     int  probeRow = -1, probeCol = -1;
@@ -1741,9 +2107,10 @@ static int RunSlideshow(const Src& S, const GammaLut& gl, const Config& cfg,
         std::cerr << "[ERROR] 找不到 ffmpeg, 無法解碼 (apt install ffmpeg)\n"; return 42; }
 
     const long n = static_cast<long>(items.size());
-    std::printf("[PLAY] %ld 檔  fps=%.2f  dwell=%.1fs%s%s%s\n",
+    std::printf("[PLAY] %ld 檔  fps=%.2f  dwell=%.1fs%s%s%s%s\n",
                 n, cfg.playFps, cfg.dwell, cfg.loopPlay ? "  loop" : "",
-                cfg.shufflePlay ? "  shuffle" : "", cfg.noComp ? "  [不補償]" : "");
+                cfg.shufflePlay ? "  shuffle" : "", cfg.noComp ? "  [不補償]" : "",
+                g_dg.any ? "  [DG on]" : "");
     std::printf("[KEY]  n=下一個  b=上一個  space=暫停  q=離開\n");
 
     RawTty tty; tty.Enable();
@@ -1841,7 +2208,7 @@ static int RunSlideshow(const Src& S, const GammaLut& gl, const Config& cfg,
     return 0;
 }
 
-// 純顯示輪播 (不需要補償資料)
+// 純顯示輪播 (不需要補償資料, 也不套 DG)
 static int RunShowLoop(Framebuffer& fb, const Config& cfg) {
     std::vector<PlayItem> pl;
     if (!BuildShowList(cfg.showPath, pl)) return 42;
@@ -1890,8 +2257,9 @@ template <class Src>
 static int RunServe(const Src* S, const GammaLut& gl, const Config& cfg,
                     Framebuffer& fb) {
     std::cerr << "[SERVE] R|G|B <gray> / W <gray> / W <r> <g> <b> / C <r> <g> <b>\n"
-                 "        O <r> <g> <b> (不補償) / I <file> / S <file|dir> / N / P / q\n";
-    if (!S) std::cerr << "[SERVE] 無補償資料: 只有 S / N / P / O 可用\n";
+                 "        O <r> <g> <b> (不補償) / I <file> / S <file|dir> / N / P\n"
+                 "        D off | D <file> | D [R|G|B] <a:b,c:d> (熱換 DG) / q\n";
+    if (!S) std::cerr << "[SERVE] 無補償資料: 只有 S / N / P / O / D 可用\n";
 
     std::vector<uint8_t> buf;
     int bw = S ? S->cols : 0, bh = S ? S->rows : 0;
@@ -1930,6 +2298,49 @@ static int RunServe(const Src* S, const GammaLut& gl, const Config& cfg,
         const char c = static_cast<char>(std::toupper((unsigned char)tok[0]));
         const auto t0 = Clock_::now();
         bool ok = false;
+
+        // ---- DG 熱換 (不需補償資料) ----
+        if (c == 'D') {
+            std::string rest;
+            std::getline(iss, rest);
+            const size_t s0 = rest.find_first_not_of(" \t");
+            if (s0 == std::string::npos) rest.clear();
+            else rest = rest.substr(s0, rest.find_last_not_of(" \t\r") - s0 + 1);
+
+            if (rest.empty() || rest == "off" || rest == "OFF") {
+                g_dg.Identity(); InitBlendLut();
+                std::cout << "OK DG off" << std::endl; continue;
+            }
+            // 可選的通道前綴: D R 1:2,...
+            int mask = 0b111;
+            if (rest.size() >= 2 && (rest[1] == ' ' || rest[1] == '\t')) {
+                const char ch = static_cast<char>(std::toupper((unsigned char)rest[0]));
+                if (ch == 'R' || ch == 'G' || ch == 'B') {
+                    mask = (ch == 'R') ? 0b001 : (ch == 'G') ? 0b010 : 0b100;
+                    rest = rest.substr(2);
+                    const size_t s1 = rest.find_first_not_of(" \t");
+                    rest = (s1 == std::string::npos) ? "" : rest.substr(s1);
+                }
+            }
+            if (rest.empty()) { std::cout << "ERR arg" << std::endl; continue; }
+
+            bool good;
+            fs::path cand = rest;
+            if (cand.is_relative() && !cfg.baseDir.empty()) cand = cfg.baseDir / cand;
+            std::error_code ec;
+            if (fs::is_regular_file(cand, ec)) {
+                good = g_dg.LoadFile(cand, cfg.dgInterp);
+            } else if (rest.find(':') != std::string::npos ||
+                       rest.find(',') != std::string::npos) {
+                good = g_dg.LoadInline(rest, mask, cfg.dgInterp);
+            } else {
+                std::cout << "ERR path" << std::endl; continue;
+            }
+
+            InitBlendLut();
+            std::cout << "OK DG (畫面未自動重繪, 請再送一次顯示指令)" << std::endl;
+            continue;
+        }
 
         if ((c == 'R' || c == 'G' || c == 'B' || c == 'W' || c == 'C' || c == 'I') && !S) {
             std::cout << "ERR no comp data" << std::endl; continue;
@@ -2082,13 +2493,14 @@ static int RunOffline(const Src& S, const GammaLut& gl, const Config& cfg) {
     if (cfg.content == Content::InFile) {
         InImage in;
         if (!LoadFrame(cfg.inFile, S.cols, S.rows, in)) return 15;
-        std::printf("[Apply] gamma=%.4f  round=%s\n", GAMMA,
-                    cfg.rmode == RoundMode::Trunc ? "trunc" : "nearest");
+        std::printf("[Apply] gamma=%.4f  round=%s  DG=%s\n", GAMMA,
+                    cfg.rmode == RoundMode::Trunc ? "trunc" : "nearest",
+                    g_dg.any ? g_dg.source.c_str() : "off");
         const auto ta = Clock_::now();
         const ApplyStat as = ApplyImage(S, in, gl, cfg.rmode, buf);
         if (!as.ok) return 16;
         std::printf("  sat>255 : %zu (%.3f%%)\n", as.over, 100.0 * as.over / S.npix);
-        std::printf("  in>%d   : %zu (%.3f%%)  [外插區]\n",
+        std::printf("  in>%d   : %zu (%.3f%%)  [外插區, 已計入 DG]\n",
                     LEVELS[GL_COUNT - 1], as.hiIn, 100.0 * as.hiIn / S.npix);
         std::printf("[Apply] %.0f ms\n", MsSince(ta));
         std::snprintf(nm, sizeof(nm), "%s_comp.bmp", cfg.inFile.stem().string().c_str());
@@ -2131,8 +2543,9 @@ static int RunOffline(const Src& S, const GammaLut& gl, const Config& cfg) {
     if (cfg.gray > 0) grays.push_back(cfg.gray);
     else for (int i = 0; i < GL_COUNT; ++i) grays.push_back(LEVELS[i]);
 
-    std::printf("[Render] %dx%d  round=%s  zoom=%d\n", S.cols, S.rows,
-                cfg.rmode == RoundMode::Trunc ? "trunc" : "nearest", cfg.zoom);
+    std::printf("[Render] %dx%d  round=%s  zoom=%d  DG=%s\n", S.cols, S.rows,
+                cfg.rmode == RoundMode::Trunc ? "trunc" : "nearest", cfg.zoom,
+                g_dg.any ? g_dg.source.c_str() : "off");
 
     const auto t0 = Clock_::now();
     int written = 0;
@@ -2146,8 +2559,9 @@ static int RunOffline(const Src& S, const GammaLut& gl, const Config& cfg) {
             std::snprintf(nm, sizeof(nm), "%c%03d.bmp", CH_TAG[s], g);
             if (!WriteBMP24(cfg.outFolder / nm, w, h, buf)) return 14;
             ++written;
-            std::printf("  %-12s (%dx%d)  sat>255: %6zu (%.3f%%)   <0: %zu\n",
-                        nm, w, h, rs.over, 100.0 * rs.over / S.npix, rs.under);
+            std::printf("  %-12s (%dx%d)  DG %3d->%3d  sat>255: %6zu (%.3f%%)   <0: %zu\n",
+                        nm, w, h, g, g_dg.At(s, g), rs.over,
+                        100.0 * rs.over / S.npix, rs.under);
         }
     }
     std::printf("[Done] %d BMP, %.0f ms -> %s\n", written, MsSince(t0),
@@ -2191,7 +2605,7 @@ static int RunWithSource(const Src* S, const GammaLut& gl, Config& cfg) {
             rc = RunServe(S, gl, cfg, fb);
             fb.Clear(0);
         } else if (cfg.content == Content::Play) {
-            if (!S) { std::cerr << "[ERROR] --play 需要補償資料 (或加 --no-comp 亦需尺寸)\n"; rc = 1; }
+            if (!S) { std::cerr << "[ERROR] --play 需要補償資料\n"; rc = 1; }
             else { rc = RunSlideshow(*S, gl, cfg, fb); fb.Clear(0); }
         } else {
             if (!S) { std::cerr << "[ERROR] 此模式需要補償資料\n"; rc = 1; }
@@ -2252,12 +2666,24 @@ static void Usage(const char* exe) {
     "  --gray N          1..255; 省略則掃全部 7 個 GL\n"
     "  --uniform R G B   均勻目標色, 三來源在線性光空間相加\n"
     "  --white [N]       等同 --uniform N N N (預設 128)\n"
-    "  --ori R G B       純色不補償 (校正前基準畫面)\n"
+    "  --ori R G B       純色不補償 (校正前基準畫面, 不套 DG)\n"
     "  --in <file>       任意影像/影片首格, 逐像素補償\n"
     "                    尺寸相符的 BMP 走原生讀取 (不重取樣), 其餘經 ffmpeg\n"
     "  --play <dir>      輪播資料夾 (需 ffmpeg); n/b/space/q 控制\n"
-    "  --show <file|dir> 純顯示: 不查表、不內插、不過 gamma (不需補償資料)\n"
+    "  --show <file|dir> 純顯示: 不查 DG、不查表、不內插、不過 gamma\n"
     "  --dir <folder>    --show / --in 相對路徑的基底\n"
+    "\nDG (輸入灰階重映射, 每通道 256 筆 / 共 768, 作用在 Blend 之前):\n"
+    "  --dg <file>       .csv / .txt。有表頭時依表頭決定欄位順序:\n"
+    "                      GL,R,G,B   每階三通道各自對應 (建議, 256 列 = 完整表)\n"
+    "                      GL,V       三通道共用\n"
+    "                    無表頭時: 每行 4 欄 (src dstR dstG dstB) 或 2 欄 (src dst),\n"
+    "                    或共 768 個值 (R256+G256+B256), 或共 256 個值\n"
+    "                    支援 # 與 // 註解、UTF-8 BOM、CRLF\n"
+    "  --dg-map <list>   三通道共用的行內指定, 如 \"1:2,192:193,200:202\"\n"
+    "  --dg-map-r <list> 只改 R 通道 (另有 --dg-map-g / --dg-map-b)\n"
+    "  --dg-fill I|interp  稀疏 anchor 以外: identity(預設)維持原值 / interp 線性內插\n"
+    "  --dg-dump         印出 256 x 3 對照表後繼續執行\n"
+    "  (不影響 --ori / --show / --make-pack)\n"
     "\n輸出:\n"
     "  [outFolder]       位置參數, 預設 .\n"
     "  --out <bmp>       單張輸出路徑\n"
@@ -2267,8 +2693,9 @@ static void Usage(const char* exe) {
     "  --also-bmp        --fb 時順便存檔\n"
     "  --serve           常駐: 資料只讀一次, stdin 每行即時顯示\n"
     "      R|G|B <gray> / W <gray> / W <r> <g> <b> / C <r> <g> <b>\n"
-    "      O <r> <g> <b> (不補償) / I <file> / S <file|dir> / N / P / q\n"
-    "  --zoom N          整數倍最近鄰放大 (取代舊版 hSize/vSize)\n"
+    "      O <r> <g> <b> (不補償) / I <file> / S <file|dir> / N / P\n"
+    "      D off | D <file> | D [R|G|B] <a:b,c:d>  (熱換 DG) / q\n"
+    "  --zoom N          整數倍最近鄰放大\n"
     "  --fit             純顯示時影像大於螢幕就等比縮小 (最近鄰)\n"
     "\n播放:\n"
     "  --dwell S         靜態圖停留秒數 (預設 5)\n"
@@ -2281,13 +2708,15 @@ static void Usage(const char* exe) {
     "  --clamp out|load        預設 out (僅 CSV 來源有意義)\n"
     "\n診斷:\n"
     "  --stats           印每張平面的 min/max/mean/zero%/>255\n"
-    "  --probe R C       印該 pixel 的 63 個值, 配合 --gray 顯示內插結果\n"
+    "  --probe R C       印該 pixel 的 63 個值, 配合 --gray 顯示 DG + 內插結果\n"
     "  --dump-hex N      印出 bin 前 N bytes\n"
     "\nLevels = { 24, 32, 64, 96, 128, 192, 224 }\n"
     "\n範例:\n"
     "  " << exe << " --csv-dir ./GLcsv --make-pack ./maps.pack\n"
     "  " << exe << " --pack ./maps.pack --color all ./out\n"
     "  " << exe << " --bin ./test.bin --in auo.bmp --out comp.bmp\n"
+    "  " << exe << " --bin ./test.bin --dg ./dg.txt --dg-fill interp --in auo.bmp\n"
+    "  " << exe << " --bin ./test.bin --dg-map \"1:2,192:193,200:202\" --dg-dump --white 200\n"
     "  sudo " << exe << " --pack ./maps.pack --play ./test --loop --vt\n"
     "  sudo " << exe << " --flash --serve --vt\n"
     "  sudo " << exe << " --fb --vt --show ./pics --delay 3000\n";
@@ -2366,6 +2795,19 @@ int main(int argc, char* argv[]) {
         else if (a == "--play") { cfg.playDir  = need(i, "--play"); cfg.fbMode = true; }
         else if (a == "--show")   cfg.showPath = need(i, "--show");
         else if (a == "--dir")    cfg.baseDir  = need(i, "--dir");
+        // DG
+        else if (a == "--dg")       cfg.dgFile    = need(i, "--dg");
+        else if (a == "--dg-map")   cfg.dgInline  = need(i, "--dg-map");
+        else if (a == "--dg-map-r") cfg.dgInlineR = need(i, "--dg-map-r");
+        else if (a == "--dg-map-g") cfg.dgInlineG = need(i, "--dg-map-g");
+        else if (a == "--dg-map-b") cfg.dgInlineB = need(i, "--dg-map-b");
+        else if (a == "--dg-dump")  cfg.dgDump    = true;
+        else if (a == "--dg-fill") {
+            const std::string m = need(i, "--dg-fill");
+            if      (m == "identity" || m == "id") cfg.dgInterp = false;
+            else if (m == "interp")                cfg.dgInterp = true;
+            else { std::cerr << "[ERROR] --dg-fill must be identity|interp\n"; return 1; }
+        }
         // 輸出
         else if (a == "--out")       cfg.outBmp = need(i, "--out");
         else if (a == "--fb")        cfg.fbMode = true;
@@ -2479,6 +2921,20 @@ int main(int argc, char* argv[]) {
                      "(或用 --show 純顯示)\n\n";
         Usage(argv[0]); return 1;
     }
+
+    // ------------------------------------------------------------------
+    // DG 必須在 InitBlendLut() 之前載入完成
+    // ------------------------------------------------------------------
+    if (!cfg.dgFile.empty()    && !g_dg.LoadFile(cfg.dgFile, cfg.dgInterp))              return 5;
+    if (!cfg.dgInline.empty()  && !g_dg.LoadInline(cfg.dgInline,  0b111, cfg.dgInterp))  return 5;
+    if (!cfg.dgInlineR.empty() && !g_dg.LoadInline(cfg.dgInlineR, 0b001, cfg.dgInterp))  return 5;
+    if (!cfg.dgInlineG.empty() && !g_dg.LoadInline(cfg.dgInlineG, 0b010, cfg.dgInterp))  return 5;
+    if (!cfg.dgInlineB.empty() && !g_dg.LoadInline(cfg.dgInlineB, 0b100, cfg.dgInterp))  return 5;
+    if (cfg.dgDump) g_dg.Dump();
+    if (g_dg.any && (cfg.content == Content::Show || cfg.content == Content::Ori))
+        std::cerr << "[WARN] 目前內容為純顯示 / --ori, DG 不會生效\n";
+    if (g_dg.any && !cfg.makePack.empty())
+        std::cerr << "[WARN] --make-pack 存的是原始 plane, 不含 DG\n";
 
     InitBlendLut();
     GammaLut gl; gl.Init(GAMMA);
