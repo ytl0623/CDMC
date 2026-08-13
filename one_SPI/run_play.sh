@@ -1,12 +1,15 @@
 #!/bin/bash
 # CDMC: 對 ./test 內的圖片/影片做色補並循環播放，按 q 結束後回桌面
 
-# sudo chown root:root /home/auo/Desktop/CDMC/one_SPI/run_play.sh
-# sudo chmod 755 /home/auo/Desktop/CDMC/one_SPI/run_play.sh
-# echo 'auo ALL=(root) NOPASSWD: /home/auo/Desktop/CDMC/one_SPI/run_play.sh' \
-#   | sudo tee /etc/sudoers.d/cdmc
-# sudo chmod 440 /etc/sudoers.d/cdmc
-# sudo visudo -c
+# 1980  sudo cp /home/auo/Desktop/CDMC/one_SPI/run_play.sh /usr/local/bin/cdmc-play.sh
+# 1981  sudo chown root:root /usr/local/bin/cdmc-play.sh
+# 1982  sudo chmod 755 /usr/local/bin/cdmc-play.sh
+# 1983  echo 'auo ALL=(root) NOPASSWD: /usr/local/bin/cdmc-play.sh' | sudo tee /etc/sudoers.d/cdmc
+# 1984  sudo chmod 440 /etc/sudoers.d/cdmc
+# 1985  sudo visudo -c
+# 1986  sudo -n /usr/local/bin/cdmc-play.sh
+# 1987  chmod +x ~/Desktop/CDMC-Play.desktop
+# 1988  gio set ~/Desktop/CDMC-Play.desktop metadata::trusted true
 
 
 
@@ -40,6 +43,7 @@ if [ -n "${CDMC_IN_VT:-}" ]; then
         echo "  41=資料夾問題  42=沒有 ffmpeg  43=全部檔案解碼失敗"
         read -rsn1 -p "按任意鍵回桌面..."
     fi
+    chvt "${ORIG_VT:-2}" 2>/dev/null
     exit $rc
 fi
 
@@ -55,5 +59,6 @@ cd "$WORK_DIR"     || { echo "[ERR] cd $WORK_DIR 失敗"; exit 1; }
 command -v ffmpeg >/dev/null || { echo "[ERR] 需要 ffmpeg：apt install ffmpeg"; exit 1; }
 command -v openvt >/dev/null || { echo "[ERR] 需要 openvt：apt install kbd"; exit 1; }
 
-exec env CDMC_IN_VT=1 openvt -s -w -- "$0"
+ORIG_VT=$(fgconsole 2>/dev/null || echo 2)
+exec env CDMC_IN_VT=1 ORIG_VT="$ORIG_VT" openvt -c 7 -s -w -f -- "$0"
 
