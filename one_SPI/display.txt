@@ -1,8 +1,0 @@
-sudo systemctl stop colord.service
-sudo systemctl mask colord.service
-export DISPLAY=:0
-xrandr --output DP-0.2 --set CTM "0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1"
-xrandr --props | grep -A2 CTM
-
-grep -i -E "depth|bpc|dither|DP-0" /var/log/Xorg.0.log
-cat /etc/X11/xorg.conf
