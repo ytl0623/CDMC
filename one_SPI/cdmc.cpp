@@ -3,7 +3,6 @@
 //     plane  表 : --csv-dir <dir>  /  --pack <file>       (63 x rows x cols float)
 //     cluster表 : --bin <file>     /  --flash             (14-bit Index + 16384x21 Rule)
 //
-//   DG : 輸入灰階重映射, 每通道獨立 256 筆 (共 768), 作用在 Blend 之前
 //
 //   g++ -O3 -march=native -std=c++17 -fopenmp cdmc.cpp -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,. -o cdmc
 //
