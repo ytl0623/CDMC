@@ -7,8 +7,9 @@ from gi.repository import Gtk, Gst, GstVideo
 
 Gst.init(None)
 
-W, H = 2048, 768
-VIDEO = "/home/auo/Desktop/4.mp4"
+# W, H = 2048, 768
+W, H = 1920, 1080
+VIDEO = "./4.mp4"
 
 w = Gtk.Window(type=Gtk.WindowType.POPUP)   # POPUP = override-redirect
 w.set_default_size(W, H)
@@ -17,11 +18,18 @@ area = Gtk.DrawingArea()
 w.add(area)
 w.show_all()
 
+# pipeline = Gst.parse_launch(
+#     f'filesrc location={VIDEO} ! decodebin ! videoconvert ! videoscale ! '
+#     f'video/x-raw,width={W},height={H} ! '
+#     f'xvimagesink name=sink force-aspect-ratio=false'
+# )
+
 pipeline = Gst.parse_launch(
-    f'filesrc location={VIDEO} ! decodebin ! videoconvert ! videoscale ! '
-    f'video/x-raw,width={W},height={H} ! '
+    f'filesrc location={VIDEO} ! decodebin ! nvvidconv ! '
+    f'video/x-raw,width={W},height={H},format=BGRx ! videoconvert ! '
     f'xvimagesink name=sink force-aspect-ratio=false'
 )
+
 pipeline.get_by_name('sink').set_window_handle(area.get_window().get_xid())
 
 def on_msg(bus, msg):
