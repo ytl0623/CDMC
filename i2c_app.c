@@ -1,6 +1,7 @@
 /*
  * gcc -Wall -O2 i2c_app.c -o i2c_app -li2c
- * ./i2c_app
+ * ./i2c_app        讀取一次目前段位
+ * ./i2c_app -w     持續監看，位置改變時才輸出
  */
 
 #include <stdio.h>
@@ -10,38 +11,51 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <linux/i2c-dev.h>
 #include <i2c/smbus.h>
 
-
-#define I2C_BUS   7
-#define I2C_ADDR  0x20
-#define I2C_REG   0x00
-
+#define I2C_BUS      7
+#define I2C_ADDR     0x20
+#define KNOB_REG     0x00
+#define KNOB_STEPS   12          /* 有效值 0 ~ 11 */
+#define POLL_US      100000      /* 監看模式取樣週期 100ms */
 
 static int g_fd = -1;
+static volatile sig_atomic_t g_run = 1;
+
+static void on_sigint(int sig) { (void)sig; g_run = 0; }
 
 static int i2c_init(void)
 {
     char dev[32];
+    unsigned long funcs;
+
     snprintf(dev, sizeof(dev), "/dev/i2c-%d", I2C_BUS);
 
     g_fd = open(dev, O_RDWR);
     if (g_fd < 0) {
-        fprintf(stderr, "open %s failed: %s (errno %d)\n",
-                dev, strerror(errno), errno);
+        fprintf(stderr, "open %s failed: %s (%d)\n", dev, strerror(errno), errno);
         return -1;
+    }
+    if (ioctl(g_fd, I2C_FUNCS, &funcs) < 0 ||
+        !(funcs & I2C_FUNC_SMBUS_READ_BYTE_DATA)) {
+        fprintf(stderr, "adapter 不支援 SMBus read byte data\n");
+        goto err;
     }
     if (ioctl(g_fd, I2C_SLAVE, I2C_ADDR) < 0) {
-        fprintf(stderr, "set slave 0x%02X failed: %s (errno %d)\n",
-                I2C_ADDR, strerror(errno), errno);
-        close(g_fd);
-        g_fd = -1;
-        return -1;
+        fprintf(stderr, "set slave 0x%02X failed: %s (%d)%s\n",
+                I2C_ADDR, strerror(errno), errno,
+                errno == EBUSY ? " — 位址已被 kernel driver 佔用" : "");
+        goto err;
     }
-    printf("開啟 %s, addr 0x%02X, reg 0x%02X\n\n", dev, I2C_ADDR, I2C_REG);
     return 0;
+
+err:
+    close(g_fd);
+    g_fd = -1;
+    return -1;
 }
 
 static void i2c_deinit(void)
@@ -49,79 +63,53 @@ static void i2c_deinit(void)
     if (g_fd >= 0) { close(g_fd); g_fd = -1; }
 }
 
-static int read_u8(uint8_t reg, uint8_t *out)
+/* 讀取旋鈕段位，成功回傳 0 ~ 11，失敗回傳 -1 */
+static int knob_read(void)
 {
-    __s32 v = i2c_smbus_read_byte_data(g_fd, reg);
+    __s32 v = i2c_smbus_read_byte_data(g_fd, KNOB_REG);
+
     if (v < 0) {
-        fprintf(stderr, "read 0x%02X failed: %s (errno %d)\n",
-                reg, strerror(errno), errno);
+        fprintf(stderr, "read reg 0x%02X failed: %s (%d)\n",
+                KNOB_REG, strerror(-v), -v);
         return -1;
     }
-    *out = (uint8_t)v;
-    return 0;
-}
-
-static int read_u16(uint8_t reg, uint16_t *out)   /* 大端序 */
-{
-    __s32 v = i2c_smbus_read_word_data(g_fd, reg);
-    if (v < 0) {
-        fprintf(stderr, "read 0x%02X failed: %s (errno %d)\n",
-                reg, strerror(errno), errno);
+    if (v >= KNOB_STEPS) {
+        fprintf(stderr, "unexpected value 0x%02X (超出 0~%d)\n",
+                (unsigned)v, KNOB_STEPS - 1);
         return -1;
     }
-    *out = (uint16_t)(((v & 0xFF) << 8) | ((v >> 8) & 0xFF));
-    return 0;
+    return (int)v;
 }
 
-static int read_block(uint8_t reg, uint8_t *buf, uint8_t len)
+int main(int argc, char *argv[])
 {
-    __s32 n = i2c_smbus_read_i2c_block_data(g_fd, reg, len, buf);
-    if (n < 0) {
-        fprintf(stderr, "read block 0x%02X failed: %s (errno %d)\n",
-                reg, strerror(errno), errno);
-        return -1;
+    int watch = (argc > 1 && strcmp(argv[1], "-w") == 0);
+    int pos, prev = -1;
+    int ret = EXIT_SUCCESS;
+
+    if (i2c_init() < 0)
+        return EXIT_FAILURE;
+
+    if (!watch) {
+        pos = knob_read();
+        if (pos < 0)
+            ret = EXIT_FAILURE;
+        else
+            printf("旋鈕位置: 第 %d 段 (raw 0x%02X)\n", pos + 1, pos);
+    } else {
+        signal(SIGINT, on_sigint);
+
+        while (g_run) {
+            pos = knob_read();
+            if (pos >= 0 && pos != prev) {
+                printf("raw 0x%02X\n", pos);
+                fflush(stdout);
+                prev = pos;
+            }
+            usleep(POLL_US);
+        }
     }
-    return n;
-}
-
-static int write_u8(uint8_t reg, uint8_t val)
-{
-    if (i2c_smbus_write_byte_data(g_fd, reg, val) < 0) {
-        fprintf(stderr, "write 0x%02X = 0x%02X failed: %s (errno %d)\n",
-                reg, val, strerror(errno), errno);
-        return -1;
-    }
-    return 0;
-}
-
-static int write_u16(uint8_t reg, uint16_t val)   /* 大端序 */
-{
-    uint16_t sw = (uint16_t)((val << 8) | (val >> 8));
-    if (i2c_smbus_write_word_data(g_fd, reg, sw) < 0) {
-        fprintf(stderr, "write 0x%02X = 0x%04X failed: %s (errno %d)\n",
-                reg, val, strerror(errno), errno);
-        return -1;
-    }
-    return 0;
-}
-
-int main(void)
-{
-    if (i2c_init() < 0) return EXIT_FAILURE;
-
-    uint8_t val;
-
-    // R
-    if (read_u8(I2C_REG, &val) == 0)
-        printf("read  reg 0x%02X = 0x%02X\n", I2C_REG, val);
-
-    // W
-    if (write_u8(I2C_REG, 0x80) == 0)
-        printf("write reg 0x%02X = 0x80\n", I2C_REG);
-    
-    if (read_u8(I2C_REG, &val) == 0)
-        printf("read  reg 0x%02X = 0x%02X\n", I2C_REG, val);
 
     i2c_deinit();
-    return EXIT_SUCCESS;
+    return ret;
 }
