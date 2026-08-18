@@ -24,7 +24,5 @@ rad.json
 #Test results file
 TestResults.xml
 
-*.bmp
 *.pack
-*.csv
 *.mp4
