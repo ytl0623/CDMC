@@ -430,7 +430,7 @@ const uint8_t PBI_Initial_Table[][CMDDATA_LENGTH_MAX+1] =
 
                         { 1,0xFE, 0x1A }, // H Resolution
 
-                        { 1,0x39, 0x03 }, // SD_COF_en=1, SD_MAPCASE=1, SD_1ST_p=1
+                        { 1,0x39, 0x02 }, // SD_COF_en=1, SD_MAPCASE=1, SD_1ST_p=1
 
                         { 1,0x3A, 0x32 },
 
