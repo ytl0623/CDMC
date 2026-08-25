@@ -250,9 +250,9 @@ int main(int argc, char *argv[])
     /* ---------- 3. 讀表送指令 ---------- */
     failCount = InitPanel(ftHandle, slaveAddr, mode);
 
-    /* 需要時再打開：
+
        failCount += SendGammaTable(ftHandle, slaveAddr);
-    */
+
 
     if (failCount == 0)
         printf("全部指令寫入成功。\n");

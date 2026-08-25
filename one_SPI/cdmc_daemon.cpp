@@ -628,7 +628,7 @@ static bool in_cooldown() {
 }
 
 static bool do_panel_init(const char* why) {
-    int rc = run_cmd(why, "./I2C_Write", 8);
+    int rc = run_cmd(why, "./I2C_Write", 20);
     if (rc != 0) {
         fprintf(stderr, "[WARN] I2C init 失敗 (code=%d)\n", rc);
         return false;
