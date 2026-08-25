@@ -29,3 +29,17 @@ sudo apt install -y \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
   gstreamer1.0-libav gstreamer1.0-x \
   nvidia-l4t-gstreamer
+
+// 0825
+
+# Step 1: 上下排列，下面那塊 180 度翻轉
+xrandr \
+  --output DP-0.2 --mode 1036x660 --pos 0x0   --rotate normal --primary \
+  --output DP-0.1 --mode 1036x660 --pos 0x660 --rotate inverted
+
+# Step 2: 合併成一個虛擬螢幕
+xrandr --setmonitor Combined auto DP-0.2,DP-0.1
+
+xrandr --listmonitors
+
+xrandr --delmonitor Combined
