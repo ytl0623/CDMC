@@ -8,8 +8,8 @@ from gi.repository import Gtk, Gst, GstVideo
 Gst.init(None)
 
 # W, H = 2048, 768
-W, H = 1920, 1080
-VIDEO = "./4.mp4"
+W, H = 1036, 1320
+VIDEO = "./car.mp4"
 
 w = Gtk.Window(type=Gtk.WindowType.POPUP)   # POPUP = override-redirect
 w.set_default_size(W, H)
