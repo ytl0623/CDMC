@@ -8,7 +8,7 @@
  *   sudo ./I2C_Write --list                 列出偵測到的 FT4222 與對應 panel 編號
  *   sudo ./I2C_Write --all                  兩片都燒 (PBI 模式)
  *   sudo ./I2C_Write --all fd               兩片都燒 (User_Code 模式)
- *   sudo ./I2C_Write --panel 0              只燒 PANEL0
+ *   sudo ./I2C_Write --panel 0              只燒 PANEL0 (左上USB)
  *   sudo ./I2C_Write --panel 0 --panel 1    指定多片
  *   sudo ./I2C_Write --loc 0x1080           直接指定 chip base
  *   sudo ./I2C_Write                        無參數 = --all (相容舊行為)
@@ -56,6 +56,9 @@ typedef enum { PBI = 0, FD = 1 } Mode;
 #define RESET_HIGH_US       10000
 #define RESET_LOW_US        10000
 #define RESET_WAIT_US       120000
+
+#define WRITE_RETRY         5
+#define ABORT_AFTER_FAILS   8
 
 /* ---------------- 全域選項 ---------------- */
 static int  g_cmdDelayUs = 20000;      /* 對應 HAL_Delay(20) */
@@ -370,6 +373,7 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
                          const char *tableName, const char *panelName)
 {
     int    failCount = 0;
+    int    consecFail = 0;  
     size_t i;
 
     printf("[%s] === 開始寫入 %s (%zu 列) ===\n", panelName, tableName, rows);
@@ -417,19 +421,34 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
             if (rc != 0)
             {
                 failCount++;
+                consecFail++;                       /* ← 新增 */
+
                 if (len <= 1)
                     printf("[%s][錯誤] 第 %zu 列寫入失敗: cmd=0x%02X, data=0x%02X\n",
                            panelName, i, cmd, d0);
                 else
                     printf("[%s][錯誤] 第 %zu 列寫入失敗: cmd=0x%02X, data=0x%02X 0x%02X\n",
                            panelName, i, cmd, d0, d1);
+
+                /* ← 新增：連續失敗過多，判定此片沒接面板，不再浪費時間 */
+                if (consecFail >= ABORT_AFTER_FAILS)
+                {
+                    printf("[%s][錯誤] 連續 %d 列失敗，判定面板未連接，"
+                           "中止此片剩餘指令\n", panelName, consecFail);
+                    failCount++;
+                    break;
+                }
             }
             else
             {
+                consecFail = 0;                     /* ← 新增 */
                 printf("[%s][提示] 第 %zu 列 cmd=0x%02X 重試後成功\n",
                        panelName, i, cmd);
             }
         }
+
+        if (rc == 0)
+            consecFail = 0;
 
         if (g_cmdDelayUs > 0)
             usleep(g_cmdDelayUs);

@@ -680,10 +680,43 @@ static void report_burn_result(int rc) {
     fprintf(stderr, "\n");
 }
 
-// ★ 燒錄目前所有 FT4222（I2C_Write 內部依序處理）★
-static bool do_panel_init(const char* why) {
+static int count_ft4222() {
+    FILE* p = popen("timeout 10 ./I2C_Write --list 2>/dev/null", "r");
+    if (!p) return -1;
+
+    char line[256];
+    int  n = 0;
+    bool saw_header = false;
+    while (fgets(line, sizeof(line), p)) {
+        if (strstr(line, "FT4222 / Panel")) { saw_header = true; continue; }
+        // 只算 "  [0] PANEL0  base=... OK" 這種行
+        if (strstr(line, "base=0x") && strstr(line, "OK")) n++;
+    }
+    pclose(p);
+    return saw_header ? n : -1;
+}
+
+static bool do_panel_init(const char* why, int panel_cnt) {
+    int ft = count_ft4222();
+
+    if (ft < 0) {
+        fprintf(stderr, "[WARN] 無法取得 FT4222 數量，仍嘗試燒錄\n");
+    } else {
+        fprintf(stderr, "[CHK ] FT4222 %d 顆 / 面板 %d 片\n", ft, panel_cnt);
+        if (panel_cnt > 0 && ft < panel_cnt)
+            fprintf(stderr, "[WARN] ★ FT4222 只有 %d 顆，少於面板 %d 片，"
+                            "將有面板不會被初始化 ★\n", ft, panel_cnt);
+        if (panel_cnt > 0 && ft > panel_cnt)
+            fprintf(stderr, "[WARN] FT4222 有 %d 顆但只認到 %d 片面板，"
+                            "空的那顆會 I2C NAK 並拖慢燒錄\n", ft, panel_cnt);
+    }
+
     int rc = run_cmd(why, "./I2C_Write --all", I2C_WRITE_TIMEOUT_SEC);
     report_burn_result(rc);
+
+    // FT 數不足時，即使 rc==0 也不算完全成功
+    if (rc == 0 && ft > 0 && panel_cnt > 0 && ft < panel_cnt)
+        return false;
     return rc == 0;
 }
 
@@ -699,7 +732,7 @@ static void burn_now(const char* why, const char* names, int64_t t_event, int co
     if (PANEL_SETTLE_MS > 0) usleep(PANEL_SETTLE_MS * 1000);
 
     int64_t t0 = now_ms();
-    do_panel_init(why);
+    do_panel_init(why, count);
     fprintf(stderr, "[DP  ] 燒錄耗時 %lld ms\n", (long long)(now_ms() - t0));
 
     // 排掉 I2C_Write 各片 PanelReset 造成的 hotplug 事件
@@ -734,8 +767,11 @@ static int wait_panel_stable(char* names, size_t nlen, int budget_ms) {
 // 依數量變化決定動作
 static void apply_count(const char* why, const char* names,
                         int cur, int64_t t_event) {
-    if (in_cooldown()) {          // 冷卻期：吸收自身 reset 造成的變化
-        g_last_count = cur;
+    if (in_cooldown()) {
+        // 冷卻期只吸收事件，不更新基準；
+        // 冷卻結束後 poll 會再比一次，該補燒的仍會補燒
+        fprintf(stderr, "[DP  ] 冷卻期內偵測到 %d 片，暫不動作 (基準仍為 %d)\n",
+                cur, g_last_count);
         return;
     }
 
@@ -1046,7 +1082,11 @@ int main() {
             #else
             {
                 g_burning = true;
-                bool ok = do_panel_init("RESET_I2C_INIT");
+
+                char names0[256] = "";
+                int c0 = panel_count(names0, sizeof(names0));   // ← 先量一次
+
+                bool ok = do_panel_init("RESET_I2C_INIT", c0 > 0 ? c0 : 0);
                 read_drm_hotplug(g_uevt);
                 g_init_done_ms = now_ms();
                 g_burning = false;
