@@ -1,5 +1,5 @@
 /*
- gcc -o I2C_Write I2C_Write.c \
+ gcc -O2 -Wall -o I2C_Write I2C_Write.c \
       -L. \
       -lft4222 -lftd2xx \
       -lpthread -lrt -ldl \

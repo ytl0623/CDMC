@@ -8,64 +8,46 @@
 #include <cerrno>
 #include <cstdlib>
 #include <ctime>
-
 #include <fcntl.h>
 #include <unistd.h>
 #include <termios.h>
 #include <sys/wait.h>
 #include <sys/reboot.h>
 #include <signal.h>
-
 #include <sys/ioctl.h>
 #include <linux/kd.h>
-
-#include <dirent.h>              // DP 偵測：掃 /sys/class/drm、/run/user、/home
-#include <poll.h>                // 主迴圈多路等待
-#include <sys/socket.h>          // uevent netlink
+#include <dirent.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <linux/netlink.h>
 
-// ─── 設定 ─────────────────────────────────────────
 static const char*   PORT      = "/dev/ttyUSB0";
 static const speed_t BAUD      = B3000000;
 static const char*   WORK_DIR  = "/home/auo/Desktop/CDMC/one_SPI";
-
-static const char*   SHOW_DIR  = "./show";
 static const char*   FB_DEV    = "/dev/fb0";
-
 static const char*   BMP_DIR   = "./test";
 static const int     BMP_MAX   = 4;
 
 #define USE_VT_GRAPHICS 1
 
-// ═══ DP 面板偵測 / 立即燒錄設定 ═══════════════════
-static const char*   PANEL_MODE = "1036x660";     // 目標面板解析度
+static const char*   PANEL_MODE = "1036x660";
+static const int EXPECT_PANELS       = 2;
+static const int PANEL_STABLE_MS     = 400;
+static const int STARTUP_STABLE_MS   = 3000;
 
-// ★ 多面板設定 ★
-static const int EXPECT_PANELS       = 2;     // 預期面板數；達到此數立即燒，不再等
-static const int PANEL_STABLE_MS     = 400;   // 數量需維持不變多久才視為穩定
-static const int STARTUP_STABLE_MS   = 3000;  // 開機時等待數量穩定的預算
-
-// I2C_Write --all 的逾時。4 顆 FT4222 × LEGACY reset 約需 15 秒，留足餘裕
 static const int I2C_WRITE_TIMEOUT_SEC = 30;
 
-// ★ 熱插拔反應速度 ★
-static const int HOTPLUG_SETTLE_MS   = 0;    // 收到 uevent 後先等多久 (0 = 完全不等)
-static const int HOTPLUG_CONFIRM_MS  = 4000; // 收到事件後最多花多久確認面板
-static const int HOTPLUG_RETRY_MS    = 60;   // 確認迴圈的重試間隔
-static const int PANEL_SETTLE_MS     = 0;    // 確認到面板後、燒錄前的緩衝 (0 = 立即燒)
-
-// I2C_Write 的 PanelReset 自己會造成 hotplug，這段時間內的事件全部吸收
-// (燒錄「期間」由 g_burning 擋，這裡是燒完之後的尾巴)
+static const int HOTPLUG_SETTLE_MS   = 0;
+static const int HOTPLUG_CONFIRM_MS  = 4000;
+static const int HOTPLUG_RETRY_MS    = 60;
+static const int PANEL_SETTLE_MS     = 0;
 static const int SELF_EVENT_COOLDOWN_MS = 5000;
+static const int PANEL_WAIT_SEC   = 8;
+static const int POLL_TIMEOUT_MS  = 1000;
 
-static const int PANEL_WAIT_SEC   = 8;    // 開機時最多等幾秒
-static const int POLL_TIMEOUT_MS  = 1000; // 沒事件時的保險複查間隔
-
-// ═══ UART 重連設定 ═══════════════════════════════
 static const int SERIAL_RETRY_MS     = 1000;
 static const int UART_REOPEN_WAIT_MS = 15000;
 
-// ═══ 偵測來源設定 ═══════════════════════════════
 #define USE_XRANDR_DETECT 1
 static const int X_REPROBE_MS = 15000;
 #define USE_EDID_CHECK 0
@@ -75,7 +57,6 @@ static const int X_REPROBE_MS = 15000;
 
 #define MAX_PANELS 8
 
-// ─── 命令 ─────────────────────────────────────────
 static const uint8_t CMD_RESET     = 0x00;
 static const uint8_t CMD_UART_RECV = 0x01;
 static const uint8_t CMD_SPI_WRITE = 0x02;
@@ -865,14 +846,12 @@ static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     char cmd[384];
 #if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp test.bin %s --color W "
-        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s --vt",
-        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
+        "./cdmc test.bin --also-bmp --color W "
+        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s --vt", (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #else
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp test.bin %s --color W "
-        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s",
-        SHOW_DIR, (int)rVal, (int)gVal, (int)bVal, FB_DEV);
+        "./cdmc test.bin --also-bmp --color W "
+        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s", (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #endif
     int rc = run_cmd("RENDER+SHOW(RGB-merge)", cmd, 10);
     if (rc != 0) fprintf(stderr, "[ERR ] render/show failed (code=%d)\n", rc);
@@ -884,11 +863,11 @@ static int run_show_ori(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     char cmd[384];
 #if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp test.bin --fb --ori -r %d -g %d -b %d --fbdev %s --vt",
+        "./cdmc test.bin --fb --ori -r %d -g %d -b %d --fbdev %s --vt",
         (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #else
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp test.bin --fb --ori -r %d -g %d -b %d --fbdev %s",
+        "./cdmc test.bin --fb --ori -r %d -g %d -b %d --fbdev %s",
         (int)rVal, (int)gVal, (int)bVal, FB_DEV);
 #endif
     int rc = run_cmd("RENDER+SHOW(ORI)", cmd, 10);
@@ -911,10 +890,10 @@ static int run_show_bmp(uint8_t idx) {
     char cmd[384];
 #if USE_VT_GRAPHICS
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp --show \"%s\" --fb --fbdev %s --vt --fit", path, FB_DEV);
+        "./cdmc --show \"%s\" --fb --fbdev %s --vt --fit", path, FB_DEV);
 #else
     std::snprintf(cmd, sizeof(cmd),
-        "./cdmc_bin_to_bmp --show \"%s\" --fb --fbdev %s --fit", path, FB_DEV);
+        "./cdmc --show \"%s\" --fb --fbdev %s --fit", path, FB_DEV);
 #endif
     int rc = run_cmd("SHOW_BMP", cmd, 10);
     if (rc != 0) fprintf(stderr, "[ERR ] show bmp failed (code=%d)\n", rc);
@@ -1125,13 +1104,13 @@ int main() {
             break;
         }
 
-        case CMD_FLASH2BMP:
-        {
-            int rc = run_cmd("FLASH2BMP", "./cdmc_bin_to_bmp test.bin ./bmp", 30);
-            delay_before_ack();
-            send_result(g_fd, frame, rc == 0);
-            break;
-        }
+        // case CMD_FLASH2BMP:
+        // {
+        //     int rc = run_cmd("FLASH2BMP", "./cdmc test.bin ./bmp", 30);
+        //     delay_before_ack();
+        //     send_result(g_fd, frame, rc == 0);
+        //     break;
+        // }
 
         case CMD_SET_R:
             R_val = val;
