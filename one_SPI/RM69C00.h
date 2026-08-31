@@ -103,7 +103,7 @@ const uint8_t PBI_Initial_Table[][CMDDATA_LENGTH_MAX+1] =
 		  {1,0x07, 0x00},
 		  {1,0x08, 0x2f}, //VFP=47  0x2F
 
-		  {1,0x86, 0x16}, // Pre-DE=16H
+		  {1,0x86, 0x0F}, // Pre-DE=15H
 
 		  // Line time設定
 		  {1,0x15, 0x03},
