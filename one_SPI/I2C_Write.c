@@ -63,7 +63,7 @@ typedef enum { PBI = 0, FD = 1 } Mode;
 /* ---------------- 全域選項 ---------------- */
 static int  g_cmdDelayUs = 20000;      /* 對應 HAL_Delay(20) */
 static bool g_doReset    = true;
-static bool g_doGamma    = true;
+static bool g_doGamma    = false;
 
 /* ---------------- Panel 對照表 ---------------- */
 typedef struct {
