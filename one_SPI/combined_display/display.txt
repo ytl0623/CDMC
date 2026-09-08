@@ -1,0 +1,45 @@
+sudo systemctl stop colord.service
+sudo systemctl mask colord.service
+export DISPLAY=:0
+xrandr --output DP-0.2 --set CTM "0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1"
+xrandr --props | grep -A2 CTM
+
+grep -i -E "depth|bpc|dither|DP-0" /var/log/Xorg.0.log
+cat /etc/X11/xorg.conf
+
+// extend display
+
+xrandr -q
+
+xrandr --output DP-0.3 --mode 1920x1080 --pos 0x0 --primary --output DP-0.4 --mode 1920x1080 --pos 1920x0
+
+xrandr --setmonitor Combined 3840/1220x1080/340+0+0 DP-0.3,DP-0.4
+xrandr --setmonitor Combined auto DP-0.3,DP-0.4
+
+xrandr --listmonitors // check
+
+// 還原
+xrandr --delmonitor Combined
+
+sudo apt install -y imagemagick feh wmctrl xdotool ffmpeg
+
+sudo apt install -y \
+  python3-gi python3-gst-1.0 gir1.2-gst-plugins-base-1.0 \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+  gstreamer1.0-libav gstreamer1.0-x \
+  nvidia-l4t-gstreamer
+
+// 0825
+
+# Step 1: 上下排列，下面那塊 180 度翻轉
+xrandr \
+  --output DP-0.2 --mode 1036x660 --pos 0x0   --rotate normal --primary \
+  --output DP-0.1 --mode 1036x660 --pos 0x660 --rotate inverted
+
+# Step 2: 合併成一個虛擬螢幕
+xrandr --setmonitor Combined auto DP-0.2,DP-0.1
+
+xrandr --listmonitors
+
+xrandr --delmonitor Combined

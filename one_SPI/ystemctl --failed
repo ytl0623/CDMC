@@ -1,0 +1,45 @@
+[0m[0;4m [0m[0m[0;4m UNIT                          [0m[0m[0;4m LOAD  [0m[0m[0;4m ACTIVE[0m[0m[0;4m SUB    [0m[0m[0;4m DESCRIPTION                                                     [0m
+  anacron.service                loaded active running Run anacron jobs
+  avahi-daemon.service           loaded active running Avahi mDNS/DNS-SD Stack
+  ble_cmd_server.service         loaded active running BLE Command Server (Bless)
+  bluetooth.service              loaded active running Bluetooth service
+  containerd.service             loaded active running containerd container runtime
+  cron.service                   loaded active running Regular background program processing daemon
+  dbus.service                   loaded active running D-Bus System Message Bus
+  docker.service                 loaded active running Docker Application Container Engine
+  getty@tty1.service             loaded active running Getty on tty1
+  haveged.service                loaded active running Entropy Daemon based on the HAVEGE algorithm
+  kerneloops.service             loaded active running Tool to automatically collect and submit kernel crash signatures
+  ModemManager.service           loaded active running Modem Manager
+  networkd-dispatcher.service    loaded active running Dispatcher daemon for systemd-networkd
+  NetworkManager.service         loaded active running Network Manager
+  nv-tee-supplicant.service      loaded active running OP-TEE Client Supplicant
+  nvargus-daemon.service         loaded active running Argus daemon
+  nvfancontrol.service           loaded active running nvfancontrol service
+  nvidia-pva-allowd.service      loaded active running service for managing PVA allowlists
+  nvmemwarning.service           loaded active running Display Low memory warning
+  nvphs.service                  loaded active running PHS daemon
+  nvs-service.service            loaded active running NVS-SERVICE Embedded Sensor HAL Daemon
+  polkit.service                 loaded active running Authorization Manager
+  rpcbind.service                loaded active running RPC bind portmap service
+  rsyslog.service                loaded active running System Logging Service
+  rtkit-daemon.service           loaded active running RealtimeKit Scheduling Policy Service
+  seatd.service                  loaded active running Seat management daemon
+  serial-getty@ttyGS0.service    loaded active running Serial Getty on ttyGS0
+  serial-getty@ttyTCU0.service   loaded active running Serial Getty on ttyTCU0
+  snap.cups.cups-browsed.service loaded active running Service for snap application cups.cups-browsed
+  snap.cups.cupsd.service        loaded active running Service for snap application cups.cupsd
+  snapd.service                  loaded active running Snap Daemon
+  ssh.service                    loaded active running OpenBSD Secure Shell server
+  systemd-journald.service       loaded active running Journal Service
+  systemd-logind.service         loaded active running User Login Management
+  systemd-resolved.service       loaded active running Network Name Resolution
+  systemd-timesyncd.service      loaded active running Network Time Synchronization
+  systemd-udevd.service          loaded active running Rule-based Manager for Device Events and Files
+  user@1000.service              loaded active running User Manager for UID 1000
+  wpa_supplicant.service         loaded active running WPA supplicant
+
+LOAD   = Reflects whether the unit definition was properly loaded.
+ACTIVE = The high-level unit activation state, i.e. generalization of SUB.
+SUB    = The low-level unit activation state, values depend on unit type.
+39 loaded units listed.
