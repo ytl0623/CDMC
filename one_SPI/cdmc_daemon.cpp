@@ -1,3 +1,7 @@
+<<<<<<< HEAD
+=======
+// OK
+>>>>>>> USA
 // cdmc_daemon.cpp
 // g++ -O2 -Wall -std=c++11 cdmc_daemon.cpp -o cdmc_daemon
 // sudo ./cdmc_daemon
@@ -31,13 +35,21 @@ static const int     BMP_MAX   = 4;
 #define USE_VT_GRAPHICS 1
 
 static const char*   PANEL_MODE = "1036x660";
+<<<<<<< HEAD
 static const int EXPECT_PANELS       = 2;
+=======
+static const int EXPECT_PANELS       = 1;
+>>>>>>> USA
 static const int PANEL_STABLE_MS     = 400;
 static const int STARTUP_STABLE_MS   = 3000;
 
 static const int I2C_WRITE_TIMEOUT_SEC = 30;
 
+<<<<<<< HEAD
 static const int HOTPLUG_SETTLE_MS   = 0;
+=======
+static const int HOTPLUG_SETTLE_MS   = 300;
+>>>>>>> USA
 static const int HOTPLUG_CONFIRM_MS  = 4000;
 static const int HOTPLUG_RETRY_MS    = 60;
 static const int PANEL_SETTLE_MS     = 0;
@@ -48,9 +60,15 @@ static const int POLL_TIMEOUT_MS  = 1000;
 static const int SERIAL_RETRY_MS     = 1000;
 static const int UART_REOPEN_WAIT_MS = 15000;
 
+<<<<<<< HEAD
 #define USE_XRANDR_DETECT 1
 static const int X_REPROBE_MS = 15000;
 #define USE_EDID_CHECK 0
+=======
+#define USE_XRANDR_DETECT 0
+static const int X_REPROBE_MS = 15000;
+#define USE_EDID_CHECK 1
+>>>>>>> USA
 #define REQUIRE_MODE_MATCH 1
 #define BLIND_BURN_ON_HOTPLUG 1
 #define PANEL_DEBUG_DUMP 1
@@ -721,7 +739,11 @@ static void burn_now(const char* why, const char* names, int64_t t_event, int co
     g_init_done_ms = now_ms();
     g_burning      = false;
 
+<<<<<<< HEAD
     g_last_count = count;
+=======
+    // g_last_count = count;
+>>>>>>> USA
 }
 
 // 等待面板數量穩定。回傳最終數量，-1 = 盲眼
@@ -733,11 +755,19 @@ static int wait_panel_stable(char* names, size_t nlen, int budget_ms) {
 
     while (now_ms() - t0 < budget_ms) {
         cur = panel_count(names, nlen);
+<<<<<<< HEAD
         if (cur < 0) return -1;                       // 盲眼，交給呼叫端
 
         if (cur != last) { last = cur; last_change = now_ms(); }
 
         if (cur >= EXPECT_PANELS) return cur;         // 湊齊了，不用再等
+=======
+        if (cur < 0) return -1;
+
+        if (cur != last) { last = cur; last_change = now_ms(); }
+
+        // 數量穩定夠久才採信；湊齊 EXPECT_PANELS 也要先穩定
+>>>>>>> USA
         if (now_ms() - last_change >= PANEL_STABLE_MS) return cur;
 
         usleep(HOTPLUG_RETRY_MS * 1000);
@@ -777,30 +807,64 @@ static void panel_evaluate(const char* why) {
     apply_count(why, names, cur, t0);
 }
 
+<<<<<<< HEAD
 // ★ 收到 hotplug 事件 ★
+=======
+// ★ 收到 hotplug 事件 → 有面板就燒，拔除不燒 ★
+>>>>>>> USA
 static void on_hotplug_event() {
     if (g_burning) return;                    // 燒錄中，事件直接丟棄
 
     int64_t t_event = now_ms();
+<<<<<<< HEAD
+=======
+
+    if (in_cooldown()) {                      // 擋 I2C_Write 自己造成的 reset 事件
+        fprintf(stderr, "[DP  ] 冷卻期內收到 hotplug (%lld ms)，忽略\n",
+                (long long)(now_ms() - g_init_done_ms));
+        return;
+    }
+
+>>>>>>> USA
     if (HOTPLUG_SETTLE_MS > 0) usleep(HOTPLUG_SETTLE_MS * 1000);
 
     char names[256] = "";
     int cur = wait_panel_stable(names, sizeof(names), HOTPLUG_CONFIRM_MS);
 
+<<<<<<< HEAD
     if (cur < 0) {                            // 盲眼模式
 #if BLIND_BURN_ON_HOTPLUG
         if (in_cooldown()) return;
         fprintf(stderr, "[DP  ] 盲眼模式：hotplug 事件 → 直接燒錄全部 FT4222\n");
         burn_now("BLIND_HOTPLUG_I2C_INIT", "blind", t_event, 0);
+=======
+    if (cur == 0) {
+        fprintf(stderr, "[DP  ] hotplug 後偵測到 0 片，判定為拔除，不燒錄\n");
+        g_last_count = 0;
+        return;
+    }
+
+    if (cur < 0) {                            // 盲眼：無法判斷插拔
+#if BLIND_BURN_ON_HOTPLUG
+        fprintf(stderr, "[DP  ] 盲眼模式：hotplug → 直接燒錄全部 FT4222\n");
+        burn_now("BLIND_HOTPLUG_I2C_INIT", "blind", t_event, 0);
+#else
+        fprintf(stderr, "[DP  ] 盲眼模式且未啟用盲燒，忽略\n");
+>>>>>>> USA
 #endif
         return;
     }
 
+<<<<<<< HEAD
     if (cur == g_last_count) {
         fprintf(stderr, "[DP  ] hotplug 後數量未變 (%d)，忽略\n", cur);
         return;
     }
     apply_count("HOTPLUG_I2C_INIT", names, cur, t_event);
+=======
+    fprintf(stderr, "[DP  ] hotplug 偵測到 %d 片，執行燒錄\n", cur);
+    burn_now("HOTPLUG_I2C_INIT", names, t_event, cur);
+>>>>>>> USA
 }
 
 // ══════════════════════════════════════════════════
@@ -1002,7 +1066,11 @@ int main() {
         }
 
         if (pr == 0) {
+<<<<<<< HEAD
             panel_evaluate("POLL_I2C_INIT");
+=======
+            // panel_evaluate("POLL_I2C_INIT");
+>>>>>>> USA
             continue;
         }
 

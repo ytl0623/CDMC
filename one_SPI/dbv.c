@@ -1,5 +1,8 @@
 /*
+<<<<<<< HEAD
 
+=======
+>>>>>>> USA
  *    write(0xFE, 0x62)     切到 GOA page
  *    write(0x28, data0)    EM width
  *    write(0x29, data1)    EM width
@@ -10,8 +13,12 @@
  *
  *   sudo ./dbv                 常駐監看旋鈕，變動時套用亮度
  *   sudo ./dbv --once          讀一次旋鈕、套用後離開
+<<<<<<< HEAD
  *   sudo ./dbv --set 5         強制套用第 5 段後離開（不看旋鈕）
  *   sudo ./dbv --nits 800      套用最接近 800nits 的那一段後離開
+=======
+ *   sudo ./dbv --set 128       強制套用 val=128 後離開（不看旋鈕）
+>>>>>>> USA
  *   sudo ./dbv --table         印出亮度對照表後離開
  *   sudo ./dbv --list          列出偵測到的 FT4222
  *   sudo ./dbv --panel 0       只控制第 0 片
@@ -37,7 +44,11 @@
 /* ================================================================== */
 /* 旋鈕端設定 (Jetson 內建 I2C)                                        */
 /* ================================================================== */
+<<<<<<< HEAD
 #define KNOB_I2C_BUS      7
+=======
+#define KNOB_I2C_BUS      1
+>>>>>>> USA
 #define KNOB_I2C_ADDR     0x20
 #define KNOB_REG          0x00
 #define KNOB_STEPS        256
@@ -46,11 +57,16 @@
 /* 面板端設定 (FT4222)                                                 */
 /* ================================================================== */
 #define PANEL_ADDR_7BIT   0x40        /* 0x80 >> 1 */
+<<<<<<< HEAD
 #define PANEL_I2C_KBPS    100
+=======
+#define PANEL_I2C_KBPS    400
+>>>>>>> USA
 #define MAX_PANELS        8
 
 #define REG_PAGE          0xFE        /* page 切換暫存器 */
 #define PAGE_GOA          0x62        /* EM width 所在的 page */
+<<<<<<< HEAD
 #define REG_EM_DATA0      0x28        /* 2862h */
 #define REG_EM_DATA1      0x29        /* 2962h */
 
@@ -261,15 +277,80 @@ static const EmWideEntry g_emWide[KNOB_STEPS] = {
     { 0xD5, 0x01 }, { 0xD5, 0x01 }, { 0xD5, 0x01 }, { 0xD5, 0x01 },  /* 249 ~ 252 */
     { 0xD5, 0x01 }, { 0xD5, 0x01 }, { 0xD5, 0x01 }, { 0xD5, 0x01 },  /* 253 ~ 256 */
 };
+=======
+#define REG_PWCK5EM_DATA0 0x4E
+#define REG_PWCK5EM_DATA1 0x4F
+#define REG_EM_DATA0      0x28        /* 2862h */
+#define REG_EM_DATA1      0x29        /* 2962h */
+
+/* ==================================================================
+ * EM width 亮度對照表（開機時由 BuildEmWideTable() 產生）
+ *
+ *   val   0 ~ 206 : data0 固定 0xD6，data1 由 0x04 遞增到 0xD2
+ *   val 207 ~ 255 : data1 固定 0xD2，data0 由 0xD6 遞減到 0xA7
+ *
+ *   區段 A 共 207 階，對應 data1 的 207 個值 (0x04~0xD2)，1:1 不需內插。
+ *   區段 B 共 49 階，但 data0 只有 48 個間隔 (0xD6~0xA7)，
+ *   故用四捨五入內插，會有一組相鄰值重複，屬正常。
+ *
+ *   若實機轉向相反（轉到底反而變暗），在 BuildEmWideTable() 內
+ *   把索引改成 KNOB_STEPS-1-v 即可整張反轉。
+ * ================================================================== */
+#define SEG_A_END         206
+#define A_DATA0           0xD6
+#define A_DATA1_MIN       0x04
+#define A_DATA1_MAX       0xD2
+
+#define SEG_B_START       207
+#define B_DATA1           0xD2
+#define B_DATA0_MAX       0xD6
+#define B_DATA0_MIN       0xA6
+
+typedef struct {
+    uint8_t  data0;      /* 寫入 2862h */
+    uint8_t  data1;      /* 寫入 2962h */
+} EmWideEntry;
+
+static EmWideEntry g_emWide[KNOB_STEPS];   /* 非 const，開機時產生 */
+
+static void BuildEmWideTable(void)
+{
+    const int bSpan = (KNOB_STEPS - 1) - SEG_B_START;   /* 48 */
+    const int bDrop = B_DATA0_MAX - B_DATA0_MIN;        /* 47 */
+    int v;
+
+    /* ---- 區段 A：data0 固定，調 data1 ---- */
+    for (v = 0; v <= SEG_A_END; v++) {
+        g_emWide[v].data0 = A_DATA0;
+        g_emWide[v].data1 = (uint8_t)(A_DATA1_MIN + v);
+    }
+
+    /* ---- 區段 B：data1 固定，調 data0 ---- */
+    for (v = SEG_B_START; v < KNOB_STEPS; v++) {
+        int k = v - SEG_B_START;
+
+        g_emWide[v].data0 = (uint8_t)(B_DATA0_MAX - k*2);
+        g_emWide[v].data1 = B_DATA1;
+    }
+}
+>>>>>>> USA
 
 /* ================================================================== */
 /* 輪詢與防彈跳                                                        */
 /* ================================================================== */
+<<<<<<< HEAD
 #define POLL_US           1       /* 取樣週期 30ms */
 #define STABLE_COUNT      1           /* 連續幾次相同才視為有效 */
 #define WRITE_RETRY       3           /* 單筆寫入重試次數 */
 #define REOPEN_FAILS      5           /* 連續失敗幾次就重新列舉 USB */
 #define CMD_GAP_US        1000        /* 同一組指令之間的間隔 */
+=======
+#define POLL_US           60000           /* 取樣週期 */
+#define STABLE_COUNT      2          /* 連續幾次相同才視為有效 */
+#define WRITE_RETRY       3           /* 單筆寫入重試次數 */
+#define REOPEN_FAILS      5           /* 連續失敗幾次就重新列舉 USB */
+#define CMD_GAP_US        200        /* 同一組指令之間的間隔 */
+>>>>>>> USA
 
 #define ENUM_SETTLE_MS    3000
 #define ENUM_STEP_MS      200
@@ -347,9 +428,15 @@ static void KnobDeinit(void)
 }
 
 /*
+<<<<<<< HEAD
  * 讀取旋鈕段位。
  * 回傳 0 ~ 11 = 有效段位
  *      -1     = 讀取失敗或值超出範圍（轉動中的暫態，靜默處理）
+=======
+ * 讀取旋鈕數值。
+ * 回傳 0 ~ 255 = 有效值
+ *      -1      = 讀取失敗（轉動中的暫態，靜默處理）
+>>>>>>> USA
  */
 static int KnobRead(void)
 {
@@ -665,6 +752,17 @@ static int PanelSetEmWide(Panel *p, const EmWideEntry *e)
     }
     usleep(CMD_GAP_US);
 
+<<<<<<< HEAD
+=======
+    if (PanelWriteReg(p, REG_PWCK5EM_DATA0, e->data0) != 0)
+    return -1;
+    usleep(CMD_GAP_US);
+
+    if (PanelWriteReg(p, REG_PWCK5EM_DATA1, e->data1) != 0)
+        return -1;
+    usleep(CMD_GAP_US);
+
+>>>>>>> USA
     if (PanelWriteReg(p, REG_EM_DATA0, e->data0) != 0)
         return -1;
     usleep(CMD_GAP_US);
@@ -677,13 +775,19 @@ static int PanelSetEmWide(Panel *p, const EmWideEntry *e)
 }
 
 /*
+<<<<<<< HEAD
  * 對所有選取的面板套用某一段位的亮度。
+=======
+ * 對所有選取的面板套用某個旋鈕值的亮度。
+ * val 0~255 直接對應 g_emWide[] 索引，不再做縮放。
+>>>>>>> USA
  * 回傳成功的面板數量。
  */
 static int ApplyStep(int step)
 {
     const EmWideEntry *e;
     int i, ok = 0, needReopen = 0;
+<<<<<<< HEAD
     step = (step * 155) / 255;
 
     if (step <= 0 )
@@ -697,6 +801,13 @@ static int ApplyStep(int step)
 
    // if (step < 0 || step >= KNOB_STEPS)
       //  return 0;
+=======
+
+    if (step < 0)
+        step = 0;
+    else if (step >= KNOB_STEPS)
+        step = KNOB_STEPS - 1;
+>>>>>>> USA
 
     e = &g_emWide[step];
 
@@ -726,8 +837,13 @@ static int ApplyStep(int step)
     }
 
     if (ok > 0)
+<<<<<<< HEAD
         printf("第 %2d 段  →  2862h=0x%02X  2962h=0x%02X  (%u nits)  [%d 片]\n",
                step + 1, e->data0, e->data1, e->nits, ok);
+=======
+        printf("val=%3d  →  2862h=0x%02X  2962h=0x%02X  [%d 片]\n",
+               step, e->data0, e->data1, ok);
+>>>>>>> USA
 
     if (needReopen)
         ReopenAll();
@@ -743,6 +859,7 @@ static void DumpTable(void)
     int i;
 
     printf("\n=== EM width 亮度對照表 ===\n");
+<<<<<<< HEAD
     printf("寫入方式: 0xFE=0x62 → 0x28=data0 → 0x29=data1\n\n");
     printf("旋鈕段位   2862h   2962h    nits\n");
     printf("--------   -----   -----   -----\n");
@@ -770,6 +887,23 @@ static int FindStepByNits(int nits)
     return best;
 }
 
+=======
+    printf("寫入方式: 0xFE=0x62 → 0x28=data0 → 0x29=data1\n");
+    printf("val   0~%d : data0=0x%02X, data1 0x%02X→0x%02X\n",
+           SEG_A_END, A_DATA0, A_DATA1_MIN, A_DATA1_MAX);
+    printf("val %d~%d : data1=0x%02X, data0 0x%02X→0x%02X\n\n",
+           SEG_B_START, KNOB_STEPS - 1, B_DATA1, B_DATA0_MAX, B_DATA0_MIN);
+
+    printf("旋鈕 val   2862h   2962h\n");
+    printf("--------   -----   -----\n");
+
+    for (i = 0; i < KNOB_STEPS; i++)
+        printf("  %3d       0x%02X    0x%02X\n",
+               i, g_emWide[i].data0, g_emWide[i].data1);
+    printf("\n");
+}
+
+>>>>>>> USA
 /* ================================================================== */
 /* 用法                                                                */
 /* ================================================================== */
@@ -778,6 +912,7 @@ static void Usage(const char *prog)
     printf(
         "用法: sudo %s [選項]\n"
         "\n"
+<<<<<<< HEAD
         "  (無參數)          常駐監看旋鈕，段位變動時套用亮度\n"
         "  --once            讀一次旋鈕、套用亮度後離開\n"
         "  --set <1-%d>      強制套用指定段位後離開（不讀旋鈕）\n"
@@ -786,12 +921,25 @@ static void Usage(const char *prog)
         "  --list            列出偵測到的 FT4222 後離開\n"
         "  --panel <N>       只控制第 N 片（可重複指定，預設全部）\n"
         "  --interval <ms>   旋鈕取樣週期，預設 %d ms\n"
+=======
+        "  (無參數)          常駐監看旋鈕，數值變動時套用亮度\n"
+        "  --once            讀一次旋鈕、套用亮度後離開\n"
+        "  --set <0-%d>     強制套用指定旋鈕值後離開（不讀旋鈕）\n"
+        "  --table           印出亮度對照表後離開\n"
+        "  --list            列出偵測到的 FT4222 後離開\n"
+        "  --panel <N>       只控制第 N 片（可重複指定，預設全部）\n"
+        "  --interval <ms>   旋鈕取樣週期\n"
+>>>>>>> USA
         "  -v, --verbose     顯示旋鈕讀值與重試訊息\n"
         "  -h, --help        顯示本說明\n"
         "\n"
         "注意：本程式僅控制亮度，不做 reset、不送初始化表。\n"
         "      請先以 I2C_Write 完成面板初始化。\n",
+<<<<<<< HEAD
         prog, KNOB_STEPS, POLL_US / 1000);
+=======
+        prog, KNOB_STEPS - 1);
+>>>>>>> USA
 }
 
 /* ================================================================== */
@@ -803,12 +951,20 @@ int main(int argc, char *argv[])
     bool doTable = false;
     bool doOnce  = false;
     int  setStep = -1;
+<<<<<<< HEAD
     int  setNits = -1;
+=======
+>>>>>>> USA
     bool selAll  = true;
     bool wantPanel[MAX_PANELS];
     int  i;
     int  ret = EXIT_SUCCESS;
 
+<<<<<<< HEAD
+=======
+    BuildEmWideTable();
+
+>>>>>>> USA
     memset(wantPanel, 0, sizeof(wantPanel));
 
     /* ---------- 解析參數 ---------- */
@@ -825,6 +981,7 @@ int main(int argc, char *argv[])
         } else if (!strcmp(a, "--once")) {
             doOnce = true;
         } else if (!strcmp(a, "--set") && i + 1 < argc) {
+<<<<<<< HEAD
             setStep = atoi(argv[++i]) - 1;
             if (setStep < 0 || setStep >= KNOB_STEPS) {
                 fprintf(stderr, "[錯誤] --set 需為 1 ~ %d\n", KNOB_STEPS);
@@ -834,6 +991,11 @@ int main(int argc, char *argv[])
             setNits = atoi(argv[++i]);
             if (setNits < 0) {
                 fprintf(stderr, "[錯誤] --nits 需為正整數\n");
+=======
+            setStep = atoi(argv[++i]);
+            if (setStep < 0 || setStep >= KNOB_STEPS) {
+                fprintf(stderr, "[錯誤] --set 需為 0 ~ %d\n", KNOB_STEPS - 1);
+>>>>>>> USA
                 return EXIT_FAILURE;
             }
         } else if (!strcmp(a, "--panel") && i + 1 < argc) {
@@ -857,6 +1019,7 @@ int main(int argc, char *argv[])
         }
     }
 
+<<<<<<< HEAD
     /* --nits 換算成段位 */
     if (setNits >= 0) {
         setStep = FindStepByNits(setNits);
@@ -864,6 +1027,8 @@ int main(int argc, char *argv[])
                setNits, setStep + 1, g_emWide[setStep].nits);
     }
 
+=======
+>>>>>>> USA
     if (doTable) {
         DumpTable();
         return 0;
@@ -889,7 +1054,11 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+<<<<<<< HEAD
     /* ---------- --set / --nits：不讀旋鈕，直接套用 ---------- */
+=======
+    /* ---------- --set：不讀旋鈕，直接套用 ---------- */
+>>>>>>> USA
     if (setStep >= 0) {
         ret = (ApplyStep(setStep) > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
         CloseAllPanels();
@@ -913,7 +1082,11 @@ int main(int argc, char *argv[])
         }
 
         if (pos < 0) {
+<<<<<<< HEAD
             fprintf(stderr, "[錯誤] 無法讀到有效旋鈕段位\n");
+=======
+            fprintf(stderr, "[錯誤] 無法讀到有效旋鈕值\n");
+>>>>>>> USA
             ret = EXIT_FAILURE;
         } else {
             ret = (ApplyStep(pos) > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -928,12 +1101,21 @@ int main(int argc, char *argv[])
     signal(SIGINT,  on_signal);
     signal(SIGTERM, on_signal);
 
+<<<<<<< HEAD
     printf("\n監看中（取樣 %d ms，連續 %d 次相同才套用），Ctrl-C 離開\n\n",
            g_pollUs / 1000, STABLE_COUNT);
 
     {
         int  applied = -1;   /* 已成功套用的段位 */
         int  candid  = -1;   /* 候選段位 */
+=======
+    printf("\n監看中（取樣 %d us，連續 %d 次相同才套用），Ctrl-C 離開\n\n",
+           g_pollUs, STABLE_COUNT);
+
+    {
+        int  applied = -1;   /* 已成功套用的值 */
+        int  candid  = -1;   /* 候選值 */
+>>>>>>> USA
         int  candCnt = 0;    /* 候選連續次數 */
         bool firstOk = false;
 
@@ -979,4 +1161,8 @@ int main(int argc, char *argv[])
     printf("已關閉。\n");
 
     return ret;
+<<<<<<< HEAD
 }
+=======
+}
+>>>>>>> USA

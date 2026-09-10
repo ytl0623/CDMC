@@ -5,21 +5,22 @@
       -lpthread -lrt -ldl \
       -Wl,-rpath,.
 
- *   sudo ./I2C_Write --list                 列出偵測到的 FT4222 與對應 panel 編號
+ *   sudo ./I2C_Write --list                 列出對照表與偵測結果
  *   sudo ./I2C_Write --all                  兩片都燒 (PBI 模式)
  *   sudo ./I2C_Write --all fd               兩片都燒 (User_Code 模式)
- *   sudo ./I2C_Write --panel 0              只燒 PANEL0 (左上USB)
- *   sudo ./I2C_Write --panel 0 --panel 1    指定多片
- *   sudo ./I2C_Write --loc 0x1080           直接指定 chip base
- *   sudo ./I2C_Write                        無參數 = --all (相容舊行為)
+ *   sudo ./I2C_Write --panel 0              只燒 panel0
+ *   sudo ./I2C_Write --usb 1-2.3            依實體埠位指定
+ *   sudo ./I2C_Write                        無參數 = --all
  *
  * 其他選項:
  *   --no-reset        略過 PanelReset
- *   --no-gamma        略過 Gamma_Table
+ *   --gamma           額外寫入內建 Gamma_Table (預設關閉)
  *   --delay <ms>      每筆指令間隔 (預設 20)
- *   --config <path>   指定設定檔 (預設 /etc/cdmc/panels.conf)
  *
- * 離開碼:bitmask。bit0=PANEL0 失敗, bit1=PANEL1 失敗 ... 0 表示全部成功。
+ * panel 編號由下方 g_panelMap[] 的實體 USB 埠位決定,
+ * 不隨 USB 列舉順序或插拔順序改變。
+ *
+ * 離開碼:bitmask。bit0=第0片失敗, bit1=第1片失敗 ... 0 表示全部成功。
  */
 
 #include <stdio.h>
@@ -27,81 +28,229 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <dirent.h>
 
 #include "ftd2xx.h"
 #include "libft4222.h"
 
 #include "RM69C00.h"
 
-/* RM69C00.c 中的 Mode 定義在 main.h，這裡自行補上 */
+/* RM69C00.c 中的 Mode 定義在 main.h,這裡自行補上 */
 typedef enum { PBI = 0, FD = 1 } Mode;
+
+/* ======================================================================
+   【要改就改這裡】Panel 對照表
+   usb  : dmesg -w / lsusb -t 顯示的實體埠位,例如 1-2.1
+   name : 顯示名稱
+   表格順序即 panel 編號:第 0 列 = --panel 0
+   ※ 請與 Gamma_Write.c 的 g_panelMap[] 保持一致
+====================================================================== */
+typedef struct {
+    const char *usb;
+    const char *name;
+} PanelMap;
+
+static const PanelMap g_panelMap[] = {
+    { "1-2.1", "LEFT"  },   /* J6 上層 USB */
+    { "1-2.3", "RIGHT" },   /* J7 上層 USB */
+};
+#define PANEL_COUNT ((int)(sizeof(g_panelMap) / sizeof(g_panelMap[0])))
 
 /* ---------------- 參數設定 ---------------- */
 #define PANEL_ADDR_7BIT     0x40                       /* 0x80 >> 1 */
 #define ROW_STRIDE          (CMDDATA_LENGTH_MAX + 1)   /* 每列 6 bytes */
 #define WRITE_RETRY         5
+#define ABORT_AFTER_FAILS   8
 #define I2C_KBPS            100
 #define TABLE_ROWS(t)       (sizeof(t) / sizeof((t)[0]))
 
-#define MAX_PANELS          8
-#define DEFAULT_CONFIG      "/etc/cdmc/panels.conf"
+#define MAX_CHIPS           8
 
 /* Reset 時序。
  * LEGACY_RESET_SEQ = 1 : 保留原本 2 圈 500ms 的目視序列 (約 2 秒/片)
- * LEGACY_RESET_SEQ = 0 : 精簡版 (約 0.15 秒/片),兩片可省下約 4 秒
+ * LEGACY_RESET_SEQ = 0 : 精簡版 (約 0.15 秒/片)
  */
 #define LEGACY_RESET_SEQ    1
 #define RESET_HIGH_US       10000
 #define RESET_LOW_US        10000
 #define RESET_WAIT_US       120000
 
-#define WRITE_RETRY         5
-#define ABORT_AFTER_FAILS   8
+#define ENUM_SETTLE_MS      4000
+#define ENUM_STEP_MS         200
 
 /* ---------------- 全域選項 ---------------- */
 static int  g_cmdDelayUs = 20000;      /* 對應 HAL_Delay(20) */
 static bool g_doReset    = true;
 static bool g_doGamma    = false;
 
-/* ---------------- Panel 對照表 ---------------- */
-typedef struct {
-    DWORD locBase;          /* locId & 0xFFFFFFF0 */
-    DWORD locA, locB;       /* 兩個 interface 的完整 locId */
-    bool  hasA, hasB;
-    bool  present;
-    char  name[32];
-} Panel;
+/* ======================================================================
+   sysfs:找出每顆 FT4222 的實體 USB 埠位
+====================================================================== */
+#define SYSFS_USB_DIR   "/sys/bus/usb/devices"
+#define MAX_USB_NODES   64
 
-static Panel g_panel[MAX_PANELS];
-static int   g_panelCount = 0;
+typedef struct {
+    char port[32];      /* 1-2.1 */
+    int  busnum;
+    int  devnum;
+    char serial[32];
+} UsbNode;
+
+static UsbNode g_usb[MAX_USB_NODES];
+static int     g_usbCount = 0;
+
+static int SysReadStr(const char *dir, const char *attr, char *out, size_t n)
+{
+    char   path[512];
+    FILE  *f;
+    size_t len;
+
+    snprintf(path, sizeof(path), "%s/%s/%s", SYSFS_USB_DIR, dir, attr);
+    f = fopen(path, "r");
+    if (!f) return -1;
+    if (!fgets(out, (int)n, f)) { fclose(f); return -1; }
+    fclose(f);
+
+    len = strlen(out);
+    while (len && (out[len-1] == '\n' || out[len-1] == '\r' || out[len-1] == ' '))
+        out[--len] = '\0';
+    return 0;
+}
+
+static int SysReadInt(const char *dir, const char *attr)
+{
+    char buf[32];
+    if (SysReadStr(dir, attr, buf, sizeof(buf)) != 0) return -1;
+    return (int)strtol(buf, NULL, 10);
+}
+
+static void ScanUsbNodes(void)
+{
+    DIR           *d;
+    struct dirent *e;
+
+    g_usbCount = 0;
+    d = opendir(SYSFS_USB_DIR);
+    if (!d)
+    {
+        printf("[警告] 無法開啟 %s,埠位判定將失效\n", SYSFS_USB_DIR);
+        return;
+    }
+
+    while ((e = readdir(d)) != NULL)
+    {
+        char     vid[16], pid[16], prod[64];
+        UsbNode *u;
+
+        if (e->d_name[0] == '.')                continue;
+        if (strchr(e->d_name, ':'))             continue;   /* 介面節點 */
+        if (strncmp(e->d_name, "usb", 3) == 0)  continue;   /* root hub */
+
+        if (SysReadStr(e->d_name, "idVendor",  vid, sizeof(vid)) != 0) continue;
+        if (SysReadStr(e->d_name, "idProduct", pid, sizeof(pid)) != 0) continue;
+        if (strcasecmp(vid, "0403") != 0) continue;
+
+        prod[0] = '\0';
+        SysReadStr(e->d_name, "product", prod, sizeof(prod));
+        if (strcasecmp(pid, "601c") != 0 && strstr(prod, "FT4222") == NULL)
+            continue;
+
+        if (g_usbCount >= MAX_USB_NODES) break;
+        u = &g_usb[g_usbCount++];
+        memset(u, 0, sizeof(*u));
+        snprintf(u->port, sizeof(u->port), "%s", e->d_name);
+        u->busnum = SysReadInt(e->d_name, "busnum");
+        u->devnum = SysReadInt(e->d_name, "devnum");
+        SysReadStr(e->d_name, "serial", u->serial, sizeof(u->serial));
+    }
+    closedir(d);
+}
+
+/* locId → 實體埠位:序號 → bus/dev → locId nibble 拓撲,三段式比對 */
+static const char *ResolveUsbPath(DWORD locId, const char *serial)
+{
+    int i;
+
+    if (serial && serial[0])
+    {
+        size_t l = strlen(serial);
+        for (i = 0; i < g_usbCount; i++)
+        {
+            if (g_usb[i].serial[0] == '\0') continue;
+            if (strcmp(g_usb[i].serial, serial) == 0)
+                return g_usb[i].port;
+            /* D2XX 會在晶片序號後面加介面字母 A/B */
+            if (l > 1 && strlen(g_usb[i].serial) == l - 1
+                && strncmp(g_usb[i].serial, serial, l - 1) == 0)
+                return g_usb[i].port;
+        }
+    }
+
+    {   /* locId = (bus<<12) | (devnum<<4) | interface */
+        int bus = (int)((locId >> 12) & 0xF);
+        int dev = (int)((locId >> 4)  & 0xFF);
+        for (i = 0; i < g_usbCount; i++)
+            if (g_usb[i].busnum == bus && g_usb[i].devnum == dev)
+                return g_usb[i].port;
+    }
+
+    {   /* nibble 拓撲: 0x1211 → "1-2.1" */
+        char  path[32];
+        int   tmp[16], n = 0, k, len;
+        DWORD v = locId >> 4;
+
+        while (v && n < 16) { tmp[n++] = (int)(v & 0xF); v >>= 4; }
+        if (n >= 2)
+        {
+            len = snprintf(path, sizeof(path), "%d-%d", tmp[n-1], tmp[n-2]);
+            for (k = n - 3; k >= 0 && len < (int)sizeof(path) - 4; k--)
+                len += snprintf(path + len, sizeof(path) - len, ".%d", tmp[k]);
+            for (i = 0; i < g_usbCount; i++)
+                if (strcmp(g_usb[i].port, path) == 0)
+                    return g_usb[i].port;
+        }
+    }
+    return NULL;
+}
 
 /* ======================================================================
-   裝置列舉:把 4 個 interface 收斂成 2 顆晶片
+   FT4222 晶片列舉:把 A/B 兩個 interface 收斂成一顆晶片
 ====================================================================== */
+typedef struct {
+    DWORD locBase;
+    DWORD locA, locB;
+    bool  hasA, hasB;
+    char  usbPath[32];
+} Chip;
+
+static Chip g_chip[MAX_CHIPS];
+static int  g_chipCount = 0;
+
 static int FindOrAddChip(DWORD base)
 {
     int i;
-    for (i = 0; i < g_panelCount; i++)
-        if (g_panel[i].locBase == base)
+    for (i = 0; i < g_chipCount; i++)
+        if (g_chip[i].locBase == base)
             return i;
 
-    if (g_panelCount >= MAX_PANELS)
+    if (g_chipCount >= MAX_CHIPS)
         return -1;
 
-    memset(&g_panel[g_panelCount], 0, sizeof(Panel));
-    g_panel[g_panelCount].locBase = base;
-    return g_panelCount++;
+    memset(&g_chip[g_chipCount], 0, sizeof(Chip));
+    g_chip[g_chipCount].locBase = base;
+    return g_chipCount++;
 }
 
 static int EnumerateChips(void)
 {
-    DWORD n = 0;
-    DWORD i;
+    DWORD     n = 0, i;
     FT_STATUS st;
 
-    g_panelCount = 0;
+    g_chipCount = 0;
+    ScanUsbNodes();
 
     st = FT_CreateDeviceInfoList(&n);
     if (st != FT_OK)
@@ -117,12 +266,12 @@ static int EnumerateChips(void)
 
     for (i = 0; i < n; i++)
     {
-        DWORD flags = 0, type = 0, id = 0, locId = 0;
-        char  serial[16] = {0};
-        char  desc[64]   = {0};
+        DWORD     flags = 0, type = 0, id = 0, locId = 0;
+        char      serial[16] = {0};
+        char      desc[64]   = {0};
         FT_HANDLE h = NULL;
-        DWORD base;
-        int   idx;
+        DWORD     base;
+        int       idx;
 
         if (FT_GetDeviceInfoDetail(i, &flags, &type, &id, &locId,
                                    serial, desc, &h) != FT_OK)
@@ -136,73 +285,61 @@ static int EnumerateChips(void)
         if (idx < 0)
             continue;
 
+        if (g_chip[idx].usbPath[0] == '\0')
+        {
+            const char *up = ResolveUsbPath(locId, serial);
+            if (up)
+                snprintf(g_chip[idx].usbPath,
+                         sizeof(g_chip[idx].usbPath), "%s", up);
+        }
+
         if (strstr(desc, "FT4222 A") != NULL || (locId & 0xF) == 1)
         {
-            g_panel[idx].locA = locId;
-            g_panel[idx].hasA = true;
+            g_chip[idx].locA = locId;
+            g_chip[idx].hasA = true;
         }
         else if (strstr(desc, "FT4222 B") != NULL || (locId & 0xF) == 2)
         {
-            g_panel[idx].locB = locId;
-            g_panel[idx].hasB = true;
+            g_chip[idx].locB = locId;
+            g_chip[idx].hasB = true;
         }
     }
 
-    /* 依 locBase 由小到大排序,確保 PANEL 編號穩定 */
-    {
-        int a, b;
-        for (a = 1; a < g_panelCount; a++)
-        {
-            Panel tmp = g_panel[a];
-            for (b = a - 1; b >= 0 && g_panel[b].locBase > tmp.locBase; b--)
-                g_panel[b + 1] = g_panel[b];
-            g_panel[b + 1] = tmp;
-        }
-    }
-
-    /* 預設名稱與 present 判定 */
-    {
-        int a;
-        for (a = 0; a < g_panelCount; a++)
-        {
-            g_panel[a].present = (g_panel[a].hasA && g_panel[a].hasB);
-            if (g_panel[a].name[0] == '\0')
-                snprintf(g_panel[a].name, sizeof(g_panel[a].name),
-                         "PANEL%d", a);
-        }
-    }
-
-    return g_panelCount;
+    return g_chipCount;
 }
 
-/* ---------------- 列舉穩定化 ---------------- */
-#define ENUM_SETTLE_MS      4000   /* 最多等多久 */
-#define ENUM_STEP_MS         200   /* 重試間隔 */
-
-/* 是否每一顆找到的晶片都湊齊 A + B */
-static bool AllChipsComplete(void)
+static int FindChipByUsb(const char *usb)
 {
     int i;
-    if (g_panelCount == 0)
-        return false;
-    for (i = 0; i < g_panelCount; i++)
-        if (!g_panel[i].hasA || !g_panel[i].hasB)
+    for (i = 0; i < g_chipCount; i++)
+        if (g_chip[i].usbPath[0] && strcmp(g_chip[i].usbPath, usb) == 0)
+            return i;
+    return -1;
+}
+
+/* 本程式需要 A (I2C) 與 B (GPIO Reset) 兩個 interface */
+static bool AllMappedReady(void)
+{
+    int i;
+    for (i = 0; i < PANEL_COUNT; i++)
+    {
+        int c = FindChipByUsb(g_panelMap[i].usb);
+        if (c < 0 || !g_chip[c].hasA || !g_chip[c].hasB)
             return false;
+    }
     return true;
 }
 
-/* 重複列舉直到所有晶片完整,或逾時 */
 static int EnumerateChipsStable(void)
 {
-    int  waited = 0;
-    int  n;
+    int  waited = 0, n;
     bool warned = false;
 
     for (;;)
     {
         n = EnumerateChips();
 
-        if (n > 0 && AllChipsComplete())
+        if (n > 0 && AllMappedReady())
         {
             if (waited > 0)
                 printf("[提示] 等待 %d ms 後 USB 列舉完成 (%d 顆)\n", waited, n);
@@ -225,107 +362,46 @@ static int EnumerateChipsStable(void)
     if (n <= 0)
         printf("[錯誤] 等待 %d ms 後仍找不到 FT4222\n", ENUM_SETTLE_MS);
     else
-        printf("[警告] 等待 %d ms 後仍有晶片 interface 不完整,繼續嘗試\n",
+        printf("[警告] 等待 %d ms 後仍有對照表中的埠位不完整,繼續嘗試\n",
                ENUM_SETTLE_MS);
     return n;
-}
-
-/* ======================================================================
-   選用設定檔:固定 panel 編號與名稱,避免換 USB 孔就要改程式
-   格式 (# 開頭為註解):
-       panel0  loc=0x1080  name=LEFT
-       panel1  loc=0x1090  name=RIGHT
-====================================================================== */
-static void ApplyConfig(const char *path, bool explicitPath)
-{
-    FILE *f = fopen(path, "r");
-    char  line[256];
-    Panel ordered[MAX_PANELS];
-    int   count = 0;
-
-    if (!f)
-    {
-        if (explicitPath)
-            printf("[警告] 無法讀取設定檔 %s,改用自動列舉順序\n", path);
-        return;
-    }
-
-    memset(ordered, 0, sizeof(ordered));
-
-    while (fgets(line, sizeof(line), f))
-    {
-        char *p = line;
-        char *locStr, *nameStr;
-        DWORD base;
-        int   i;
-
-        while (*p && isspace((unsigned char)*p)) p++;
-        if (*p == '#' || *p == '\0' || *p == '\n')
-            continue;
-
-        locStr  = strstr(p, "loc=");
-        nameStr = strstr(p, "name=");
-        if (!locStr)
-            continue;
-
-        base = (DWORD)strtoul(locStr + 4, NULL, 0) & 0xFFFFFFF0u;
-        if (count >= MAX_PANELS)
-            break;
-
-        /* 從列舉結果中找出這顆晶片 */
-        for (i = 0; i < g_panelCount; i++)
-        {
-            if (g_panel[i].locBase == base)
-            {
-                ordered[count] = g_panel[i];
-                break;
-            }
-        }
-        if (i == g_panelCount)
-        {
-            /* 設定檔有寫但目前沒插 → 保留位置,標記為不存在 */
-            ordered[count].locBase = base;
-            ordered[count].present = false;
-        }
-
-        if (nameStr)
-        {
-            char nm[32];
-            if (sscanf(nameStr + 5, "%31s", nm) == 1)
-                snprintf(ordered[count].name, sizeof(ordered[count].name),
-                         "%s", nm);
-        }
-        if (ordered[count].name[0] == '\0')
-            snprintf(ordered[count].name, sizeof(ordered[count].name),
-                     "PANEL%d", count);
-
-        count++;
-    }
-    fclose(f);
-
-    if (count > 0)
-    {
-        memcpy(g_panel, ordered, sizeof(g_panel));
-        g_panelCount = count;
-        printf("[提示] 已套用設定檔 %s (%d 片)\n", path, count);
-    }
 }
 
 static void ListPanels(void)
 {
     int i;
-    printf("\n=== FT4222 / Panel 對照 ===\n");
-    if (g_panelCount == 0)
+
+    printf("\n=== Panel 對照 (依內建埠位表) ===\n");
+    for (i = 0; i < PANEL_COUNT; i++)
     {
-        printf("(未偵測到任何 FT4222)\n");
-        return;
+        int c = FindChipByUsb(g_panelMap[i].usb);
+        printf("  [%d] %-6s usb=%-9s ", i, g_panelMap[i].name, g_panelMap[i].usb);
+        if (c < 0)
+            printf("未連接\n");
+        else
+            printf("base=0x%08X A=0x%08X B=0x%08X %s\n",
+                   (unsigned)g_chip[c].locBase,
+                   (unsigned)g_chip[c].locA, (unsigned)g_chip[c].locB,
+                   (g_chip[c].hasA && g_chip[c].hasB) ? "OK" : "interface 不完整");
     }
-    for (i = 0; i < g_panelCount; i++)
+
+    printf("\n--- 目前掃到的 FT4222 ---\n");
+    if (g_chipCount == 0)
+        printf("  (無)\n");
+    for (i = 0; i < g_chipCount; i++)
     {
-        printf("  [%d] %-8s  base=0x%08X  A=0x%08X  B=0x%08X  %s\n",
-               i, g_panel[i].name, (unsigned)g_panel[i].locBase,
-               (unsigned)g_panel[i].locA, (unsigned)g_panel[i].locB,
-               g_panel[i].present ? "OK" : "不完整/未連接");
+        int j, mapped = 0;
+        for (j = 0; j < PANEL_COUNT; j++)
+            if (g_chip[i].usbPath[0]
+                && strcmp(g_chip[i].usbPath, g_panelMap[j].usb) == 0)
+            { mapped = 1; break; }
+
+        printf("  usb=%-9s base=0x%08X A=%c B=%c %s\n",
+               g_chip[i].usbPath[0] ? g_chip[i].usbPath : "?",
+               (unsigned)g_chip[i].locBase,
+               g_chip[i].hasA ? 'Y' : '-',
+               g_chip[i].hasB ? 'Y' : '-',
+               mapped ? "" : "← 不在對照表內,不會被燒");
     }
     printf("\n");
 }
@@ -372,8 +448,8 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
                          const uint8_t (*table)[ROW_STRIDE], size_t rows,
                          const char *tableName, const char *panelName)
 {
-    int    failCount = 0;
-    int    consecFail = 0;  
+    int    failCount  = 0;
+    int    consecFail = 0;
     size_t i;
 
     printf("[%s] === 開始寫入 %s (%zu 列) ===\n", panelName, tableName, rows);
@@ -421,7 +497,7 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
             if (rc != 0)
             {
                 failCount++;
-                consecFail++;                       /* ← 新增 */
+                consecFail++;
 
                 if (len <= 1)
                     printf("[%s][錯誤] 第 %zu 列寫入失敗: cmd=0x%02X, data=0x%02X\n",
@@ -430,10 +506,9 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
                     printf("[%s][錯誤] 第 %zu 列寫入失敗: cmd=0x%02X, data=0x%02X 0x%02X\n",
                            panelName, i, cmd, d0, d1);
 
-                /* ← 新增：連續失敗過多，判定此片沒接面板，不再浪費時間 */
                 if (consecFail >= ABORT_AFTER_FAILS)
                 {
-                    printf("[%s][錯誤] 連續 %d 列失敗，判定面板未連接，"
+                    printf("[%s][錯誤] 連續 %d 列失敗,判定面板未連接,"
                            "中止此片剩餘指令\n", panelName, consecFail);
                     failCount++;
                     break;
@@ -441,14 +516,15 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
             }
             else
             {
-                consecFail = 0;                     /* ← 新增 */
+                consecFail = 0;
                 printf("[%s][提示] 第 %zu 列 cmd=0x%02X 重試後成功\n",
                        panelName, i, cmd);
             }
         }
-
-        if (rc == 0)
+        else
+        {
             consecFail = 0;
+        }
 
         if (g_cmdDelayUs > 0)
             usleep(g_cmdDelayUs);
@@ -546,55 +622,67 @@ static bool PanelReset(DWORD locB, const char *panelName)
    單片完整流程:reset → I2C init → gamma
    回傳 0 = 成功
 ====================================================================== */
-static int ProcessPanel(const Panel *p, Mode mode)
+static int ProcessPanel(int panelIdx, Mode mode)
 {
-    FT_HANDLE     ftHandle = NULL;
-    FT_STATUS     ftStatus;
-    FT4222_STATUS ft4222Status;
-    int           failCount = 0;
-    int           rc;
+    const PanelMap *m = &g_panelMap[panelIdx];
+    FT_HANDLE       ftHandle = NULL;
+    FT_STATUS       ftStatus;
+    FT4222_STATUS   ft4222Status;
+    const Chip     *c;
+    int             chipIdx;
+    int             failCount = 0;
+    int             rc;
 
     printf("\n──────────────────────────────────────────────\n");
-    printf(" %s  (base=0x%08X)  mode=%s\n",
-           p->name, (unsigned)p->locBase, (mode == FD) ? "User_Code" : "PBI");
+    printf(" [%d] %s  (usb=%s)  mode=%s\n",
+           panelIdx, m->name, m->usb, (mode == FD) ? "User_Code" : "PBI");
     printf("──────────────────────────────────────────────\n");
 
-    if (!p->present)
+    chipIdx = FindChipByUsb(m->usb);
+    if (chipIdx < 0)
     {
-        printf("[%s][錯誤] 裝置未連接或 interface 不完整,跳過\n", p->name);
+        printf("[%s][錯誤] usb=%s 上找不到 FT4222,跳過\n", m->name, m->usb);
+        return 1;
+    }
+
+    c = &g_chip[chipIdx];
+    if (!c->hasA || !c->hasB)
+    {
+        printf("[%s][錯誤] interface 不完整 (A=%c B=%c),跳過\n",
+               m->name, c->hasA ? 'Y' : '-', c->hasB ? 'Y' : '-');
         return 1;
     }
 
     /* ---------- 1. Reset ---------- */
     if (g_doReset)
     {
-        if (!PanelReset(p->locB, p->name))
+        if (!PanelReset(c->locB, m->name))
             return 1;
     }
     else
     {
-        printf("[%s] 略過 Reset\n", p->name);
+        printf("[%s] 略過 Reset\n", m->name);
     }
 
     /* ---------- 2. 開啟 I2C Master ---------- */
-    ftStatus = FT_OpenEx((PVOID)(uintptr_t)p->locA, FT_OPEN_BY_LOCATION, &ftHandle);
+    ftStatus = FT_OpenEx((PVOID)(uintptr_t)c->locA, FT_OPEN_BY_LOCATION, &ftHandle);
     if (ftStatus != FT_OK)
     {
         printf("[%s][錯誤] 無法開啟 I2C 裝置 loc=0x%08X (code=%d)\n",
-               p->name, (unsigned)p->locA, (int)ftStatus);
+               m->name, (unsigned)c->locA, (int)ftStatus);
         return 1;
     }
 
     ft4222Status = FT4222_I2CMaster_Init(ftHandle, I2C_KBPS);
     if (ft4222Status != FT4222_OK)
     {
-        printf("[%s][錯誤] I2C 初始化失敗: %d\n", p->name, ft4222Status);
+        printf("[%s][錯誤] I2C 初始化失敗: %d\n", m->name, ft4222Status);
         FT_Close(ftHandle);
         return 1;
     }
 
     /* ---------- 3. 讀表送指令 ---------- */
-    rc = InitPanel(ftHandle, PANEL_ADDR_7BIT, mode, p->name);
+    rc = InitPanel(ftHandle, PANEL_ADDR_7BIT, mode, m->name);
     if (rc < 0)
     {
         FT4222_UnInitialize(ftHandle);
@@ -604,16 +692,16 @@ static int ProcessPanel(const Panel *p, Mode mode)
     failCount += rc;
 
     if (g_doGamma)
-        failCount += SendGammaTable(ftHandle, PANEL_ADDR_7BIT, p->name);
+        failCount += SendGammaTable(ftHandle, PANEL_ADDR_7BIT, m->name);
 
     /* ---------- 4. 釋放資源 ---------- */
     FT4222_UnInitialize(ftHandle);
     FT_Close(ftHandle);
 
     if (failCount == 0)
-        printf("[%s] 全部指令寫入成功。\n", p->name);
+        printf("[%s] 全部指令寫入成功。\n", m->name);
     else
-        printf("[%s] 共有 %d 筆指令寫入失敗。\n", p->name, failCount);
+        printf("[%s] 共有 %d 筆指令寫入失敗。\n", m->name, failCount);
 
     return (failCount == 0) ? 0 : 1;
 }
@@ -621,35 +709,41 @@ static int ProcessPanel(const Panel *p, Mode mode)
 /* ====================================================================== */
 static void Usage(const char *prog)
 {
+    int i;
+
     printf(
         "用法: sudo %s [選項] [pbi|fd]\n"
         "\n"
-        "  --list            列出偵測到的 FT4222 與 panel 編號後離開\n"
+        "  --list            列出對照表與偵測結果後離開\n"
         "  --all             燒錄全部 panel (預設)\n"
-        "  --panel <N>       只燒錄第 N 片 (可重複指定)\n"
-        "  --loc <0xNNNN>    直接指定 chip base (可重複指定)\n"
+        "  --panel <N>       只燒錄第 N 片 (可重複)\n"
+        "  --usb <X-Y.Z>     依實體 USB 埠位指定 (可重複)\n"
         "  --no-reset        略過 PanelReset\n"
-        "  --no-gamma        略過 Gamma_Table\n"
+        "  --gamma           額外寫入內建 Gamma_Table (預設關閉)\n"
         "  --delay <ms>      每筆指令間隔,預設 20\n"
-        "  --config <path>   設定檔路徑,預設 %s\n"
         "  pbi | fd          初始化表格模式,預設 pbi\n"
         "\n"
-        "離開碼為 bitmask:bit0=第0片失敗, bit1=第1片失敗 ... 0 表示全部成功\n",
-        prog, DEFAULT_CONFIG);
+        "內建 panel 對照表 (要改請修改原始碼 g_panelMap[] 後重新編譯):\n",
+        prog);
+
+    for (i = 0; i < PANEL_COUNT; i++)
+        printf("  panel%d  usb=%-9s name=%s\n",
+               i, g_panelMap[i].usb, g_panelMap[i].name);
+
+    printf("\n離開碼為 bitmask:bit0=第0片失敗, bit1=第1片失敗 ... "
+           "0 表示全部成功\n");
 }
 
 int main(int argc, char *argv[])
 {
-    Mode mode          = PBI;
-    bool doList        = false;
-    bool selectAll     = true;
-    bool selected[MAX_PANELS];
-    DWORD wantLoc[MAX_PANELS];
-    int   wantLocCount = 0;
-    const char *cfgPath = DEFAULT_CONFIG;
-    bool  cfgExplicit  = false;
-    int   result       = 0;
-    int   i;
+    Mode        mode      = PBI;
+    bool        doList    = false;
+    bool        selectAll = true;
+    bool        selected[PANEL_COUNT];
+    const char *wantUsb[PANEL_COUNT];
+    int         wantUsbCount = 0;
+    int         result = 0;
+    int         i;
 
     memset(selected, 0, sizeof(selected));
 
@@ -663,58 +757,37 @@ int main(int argc, char *argv[])
             Usage(argv[0]);
             return 0;
         }
-        else if (strcmp(a, "--list") == 0)
-        {
-            doList = true;
-        }
-        else if (strcmp(a, "--all") == 0)
-        {
-            selectAll = true;
-        }
+        else if (strcmp(a, "--list") == 0)      doList = true;
+        else if (strcmp(a, "--all") == 0)       selectAll = true;
+        else if (strcmp(a, "--no-reset") == 0)  g_doReset = false;
+        else if (strcmp(a, "--gamma") == 0)     g_doGamma = true;
         else if (strcmp(a, "--panel") == 0 && i + 1 < argc)
         {
             int idx = atoi(argv[++i]);
-            if (idx < 0 || idx >= MAX_PANELS)
+            if (idx < 0 || idx >= PANEL_COUNT)
             {
-                printf("[錯誤] --panel %d 超出範圍\n", idx);
+                printf("[錯誤] --panel %d 超出範圍 (0~%d)\n",
+                       idx, PANEL_COUNT - 1);
                 return 0xFF;
             }
             selected[idx] = true;
             selectAll = false;
         }
-        else if (strcmp(a, "--loc") == 0 && i + 1 < argc)
+        else if (strcmp(a, "--usb") == 0 && i + 1 < argc)
         {
-            if (wantLocCount < MAX_PANELS)
-                wantLoc[wantLocCount++] =
-                    (DWORD)strtoul(argv[++i], NULL, 0) & 0xFFFFFFF0u;
+            if (wantUsbCount < PANEL_COUNT)
+                wantUsb[wantUsbCount++] = argv[++i];
+            else
+                i++;
             selectAll = false;
-        }
-        else if (strcmp(a, "--no-reset") == 0)
-        {
-            g_doReset = false;
-        }
-        else if (strcmp(a, "--no-gamma") == 0)
-        {
-            g_doGamma = false;
         }
         else if (strcmp(a, "--delay") == 0 && i + 1 < argc)
         {
             g_cmdDelayUs = atoi(argv[++i]) * 1000;
             if (g_cmdDelayUs < 0) g_cmdDelayUs = 0;
         }
-        else if (strcmp(a, "--config") == 0 && i + 1 < argc)
-        {
-            cfgPath = argv[++i];
-            cfgExplicit = true;
-        }
-        else if (strcasecmp(a, "fd") == 0)
-        {
-            mode = FD;
-        }
-        else if (strcasecmp(a, "pbi") == 0)
-        {
-            mode = PBI;
-        }
+        else if (strcasecmp(a, "fd") == 0)      mode = FD;
+        else if (strcasecmp(a, "pbi") == 0)     mode = PBI;
         else
         {
             printf("[錯誤] 未知參數: %s\n\n", a);
@@ -727,33 +800,25 @@ int main(int argc, char *argv[])
     if (EnumerateChipsStable() <= 0)
         return 0xFF;
 
-    ApplyConfig(cfgPath, cfgExplicit);
-
     if (doList)
     {
         ListPanels();
         return 0;
     }
 
-    /* ---------- 把 --loc 換算成 index ---------- */
-    for (i = 0; i < wantLocCount; i++)
+    /* ---------- --usb 換算成 index ---------- */
+    for (i = 0; i < wantUsbCount; i++)
     {
         int j, hit = 0;
-        for (j = 0; j < g_panelCount; j++)
-        {
-            if (g_panel[j].locBase == wantLoc[i])
-            {
-                selected[j] = true;
-                hit = 1;
-                break;
-            }
-        }
+        for (j = 0; j < PANEL_COUNT; j++)
+            if (strcmp(g_panelMap[j].usb, wantUsb[i]) == 0)
+            { selected[j] = true; hit = 1; break; }
         if (!hit)
-            printf("[警告] 找不到 base=0x%08X 的裝置\n", (unsigned)wantLoc[i]);
+            printf("[警告] usb=%s 不在內建對照表內\n", wantUsb[i]);
     }
 
     if (selectAll)
-        for (i = 0; i < g_panelCount; i++)
+        for (i = 0; i < PANEL_COUNT; i++)
             selected[i] = true;
 
     ListPanels();
@@ -761,12 +826,12 @@ int main(int argc, char *argv[])
     /* ---------- 逐片序列執行 ---------- */
     {
         int any = 0;
-        for (i = 0; i < g_panelCount; i++)
+        for (i = 0; i < PANEL_COUNT; i++)
         {
             if (!selected[i])
                 continue;
             any = 1;
-            if (ProcessPanel(&g_panel[i], mode) != 0)
+            if (ProcessPanel(i, mode) != 0)
                 result |= (1 << i);
         }
         if (!any)
@@ -782,9 +847,9 @@ int main(int argc, char *argv[])
     else
     {
         printf("有 panel 失敗,bitmask = 0x%02X:", result);
-        for (i = 0; i < g_panelCount; i++)
+        for (i = 0; i < PANEL_COUNT; i++)
             if (result & (1 << i))
-                printf(" %s", g_panel[i].name);
+                printf(" %s", g_panelMap[i].name);
         printf("\n");
     }
     printf("操作完成,設備已關閉。\n");

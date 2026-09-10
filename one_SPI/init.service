@@ -1,0 +1,32 @@
+# sudo cp init.service /etc/systemd/system/init.service
+# sudo systemctl daemon-reload
+# sudo systemctl enable init.service
+# sudo systemctl restart init.service
+# sudo journalctl -u init.service -f
+
+[Unit]
+Description=Panel Init
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Before=dbv.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
+Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
+
+# 給 FT4222 一點列舉時間(視實測調整)
+ExecStartPre=/bin/sleep 1
+
+ExecStart=/home/auo/Desktop/CDMC/one_SPI/I2C_Write
+ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
+
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=init
+
+[Install]
+WantedBy=multi-user.target
