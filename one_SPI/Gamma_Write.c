@@ -31,6 +31,7 @@ gcc -O2 -Wall -o Gamma_Write Gamma_Write.c \
 #include <unistd.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <pthread.h>
 
 #include "ftd2xx.h"
 #include "libft4222.h"
@@ -62,15 +63,15 @@ static const PanelMap g_panelMap[] = {
 #define PANEL_ADDR_7BIT     0x40
 #define WRITE_RETRY         5
 #define ABORT_AFTER_FAILS   8
-#define I2C_KBPS            100
+#define I2C_KBPS            400
 
 #define MAX_CHIPS           8
 #define MAX_GAMMA_ROWS      1024
 
-#define ENUM_SETTLE_MS      4000
-#define ENUM_STEP_MS         200
+#define ENUM_SETTLE_MS      1000
+#define ENUM_STEP_MS         100
 
-static int  g_cmdDelayUs = 20000;
+static int  g_cmdDelayUs = 0;
 static bool g_dryRun     = false;
 
 /* ======================================================================
@@ -305,11 +306,13 @@ static int FindChipByUsb(const char *usb)
 }
 
 /* 本程式只用 A interface */
-static bool AllMappedReady(void)
+static bool AllMappedReady(const bool *selected)
 {
     int i;
     for (i = 0; i < PANEL_COUNT; i++)
     {
+        if (selected && !selected[i])
+            continue;
         int c = FindChipByUsb(g_panelMap[i].usb);
         if (c < 0 || !g_chip[c].hasA)
             return false;
@@ -317,7 +320,7 @@ static bool AllMappedReady(void)
     return true;
 }
 
-static int EnumerateChipsStable(void)
+static int EnumerateChipsStable(const bool *selected)
 {
     int  waited = 0, n;
     bool warned = false;
@@ -326,7 +329,7 @@ static int EnumerateChipsStable(void)
     {
         n = EnumerateChips();
 
-        if (n > 0 && AllMappedReady())
+        if (n > 0 && AllMappedReady(selected))
         {
             if (waited > 0)
                 printf("[提示] 等待 %d ms 後 USB 列舉完成 (%d 顆)\n", waited, n);
@@ -697,6 +700,10 @@ static int ProcessPanel(int panelIdx, const char *csvOverride)
         return 1;
     }
 
+    FT_SetLatencyTimer(ftHandle, 2);
+    FT_SetUSBParameters(ftHandle, 4096, 4096);
+    FT4222_SetClock(ftHandle, SYS_CLK_80);
+
     if (FT4222_I2CMaster_Init(ftHandle, I2C_KBPS) != FT4222_OK)
     {
         printf("[%s][錯誤] I2C 初始化失敗\n", m->name);
@@ -719,6 +726,22 @@ static int ProcessPanel(int panelIdx, const char *csvOverride)
     return failCount ? 1 : 0;
 }
 
+/* ======================================================================
+   pthread 雙執行緒平行處理
+====================================================================== */
+typedef struct {
+    int         panelIdx;
+    const char *csvOverride;
+    int         result;
+} PanelThreadArg;
+
+static void *GammaPanelThread(void *arg)
+{
+    PanelThreadArg *p = (PanelThreadArg *)arg;
+    p->result = ProcessPanel(p->panelIdx, p->csvOverride);
+    return NULL;
+}
+
 /* ====================================================================== */
 static void Usage(const char *prog)
 {
@@ -732,7 +755,7 @@ static void Usage(const char *prog)
         "  --panel <N>       指定第 N 片 (可重複)\n"
         "  --usb <X-Y.Z>     依實體 USB 埠位指定 (可重複)\n"
         "  --csv <path>      覆寫 CSV,套用到本次所有選中的 panel\n"
-        "  --delay <ms>      每筆指令間隔,預設 20\n"
+        "  --delay <ms>      每筆指令間隔,預設 0 (原本為 20)\n"
         "  --dry-run         只解析 CSV 並印出,不寫 I2C\n"
         "\n"
         "內建 panel 對照表 (要改請修改原始碼 g_panelMap[] 後重新編譯):\n",
@@ -806,15 +829,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (EnumerateChipsStable() <= 0 && !g_dryRun)
-        return 0xFF;
-
-    if (doList)
-    {
-        ListPanels();
-        return 0;
-    }
-
+    /* 先換算 --usb 與 --all 的選取結果,以便針對選中的面板進行列舉等待 */
     for (i = 0; i < wantUsbCount; i++)
     {
         int j, hit = 0;
@@ -829,30 +844,69 @@ int main(int argc, char *argv[])
         for (i = 0; i < PANEL_COUNT; i++)
             selected[i] = true;
 
+    if (EnumerateChipsStable(selectAll ? NULL : selected) <= 0 && !g_dryRun)
+        return 0xFF;
+
+    if (doList)
+    {
+        ListPanels();
+        return 0;
+    }
+
     ListPanels();
 
     {
-        int any = 0, chosen = 0;
+        int chosen = 0;
+        pthread_t threads[PANEL_COUNT];
+        PanelThreadArg threadArgs[PANEL_COUNT];
+        bool threadStarted[PANEL_COUNT];
+        memset(threadStarted, 0, sizeof(threadStarted));
 
         for (i = 0; i < PANEL_COUNT; i++)
             if (selected[i]) chosen++;
+
+        if (chosen == 0)
+        {
+            printf("[錯誤] 沒有選到任何 panel\n");
+            return 0xFF;
+        }
 
         if (csvPath && chosen > 1)
             printf("[警告] --csv 會套用到 %d 片 panel,"
                    "各片 gamma 不同時請改用 --panel 逐片指定\n", chosen);
 
+        printf("\n=== 啟動平行燒錄 (%d 片 panel 同時執行) ===\n", chosen);
+
         for (i = 0; i < PANEL_COUNT; i++)
         {
             if (!selected[i])
                 continue;
-            any = 1;
-            if (ProcessPanel(i, csvPath) != 0)
-                result |= (1 << i);
+
+            threadArgs[i].panelIdx    = i;
+            threadArgs[i].csvOverride = csvPath;
+            threadArgs[i].result      = 0;
+
+            if (pthread_create(&threads[i], NULL, GammaPanelThread, &threadArgs[i]) != 0)
+            {
+                printf("[%s][警告] 無法建立 pthread 執行緒,改為直接執行\n", g_panelMap[i].name);
+                threadArgs[i].result = ProcessPanel(i, csvPath);
+            }
+            else
+            {
+                threadStarted[i] = true;
+            }
         }
-        if (!any)
+
+        for (i = 0; i < PANEL_COUNT; i++)
         {
-            printf("[錯誤] 沒有選到任何 panel\n");
-            return 0xFF;
+            if (threadStarted[i])
+            {
+                pthread_join(threads[i], NULL);
+            }
+            if (selected[i] && threadArgs[i].result != 0)
+            {
+                result |= (1 << i);
+            }
         }
     }
 

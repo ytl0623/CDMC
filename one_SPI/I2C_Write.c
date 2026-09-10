@@ -32,6 +32,7 @@ gcc -O2 -Wall -o I2C_Write I2C_Write.c \
 #include <unistd.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <pthread.h>
 
 #include "ftd2xx.h"
 #include "libft4222.h"
@@ -64,25 +65,25 @@ static const PanelMap g_panelMap[] = {
 #define ROW_STRIDE          (CMDDATA_LENGTH_MAX + 1)   /* 每列 6 bytes */
 #define WRITE_RETRY         5
 #define ABORT_AFTER_FAILS   8
-#define I2C_KBPS            100
+#define I2C_KBPS            400
 #define TABLE_ROWS(t)       (sizeof(t) / sizeof((t)[0]))
 
 #define MAX_CHIPS           8
 
 /* Reset 時序。
  * LEGACY_RESET_SEQ = 1 : 保留原本 2 圈 500ms 的目視序列 (約 2 秒/片)
- * LEGACY_RESET_SEQ = 0 : 精簡版 (約 0.15 秒/片)
+ * LEGACY_RESET_SEQ = 0 : 精簡版 (約 0.12 秒/片)
  */
 #define LEGACY_RESET_SEQ    0
-#define RESET_HIGH_US       10000
-#define RESET_LOW_US        10000
+#define RESET_HIGH_US       1000
+#define RESET_LOW_US        1000
 #define RESET_WAIT_US       120000
 
-#define ENUM_SETTLE_MS      4000
-#define ENUM_STEP_MS         200
+#define ENUM_SETTLE_MS      1000
+#define ENUM_STEP_MS         100
 
 /* ---------------- 全域選項 ---------------- */
-static int  g_cmdDelayUs = 3000;      /* 對應 HAL_Delay(20) */
+static int  g_cmdDelayUs = 100;
 static bool g_doReset    = true;
 static bool g_doGamma    = false;
 
@@ -318,11 +319,13 @@ static int FindChipByUsb(const char *usb)
 }
 
 /* 本程式需要 A (I2C) 與 B (GPIO Reset) 兩個 interface */
-static bool AllMappedReady(void)
+static bool AllMappedReady(const bool *selected)
 {
     int i;
     for (i = 0; i < PANEL_COUNT; i++)
     {
+        if (selected && !selected[i])
+            continue;
         int c = FindChipByUsb(g_panelMap[i].usb);
         if (c < 0 || !g_chip[c].hasA || !g_chip[c].hasB)
             return false;
@@ -330,7 +333,7 @@ static bool AllMappedReady(void)
     return true;
 }
 
-static int EnumerateChipsStable(void)
+static int EnumerateChipsStable(const bool *selected)
 {
     int  waited = 0, n;
     bool warned = false;
@@ -339,7 +342,7 @@ static int EnumerateChipsStable(void)
     {
         n = EnumerateChips();
 
-        if (n > 0 && AllMappedReady())
+        if (n > 0 && AllMappedReady(selected))
         {
             if (waited > 0)
                 printf("[提示] 等待 %d ms 後 USB 列舉完成 (%d 顆)\n", waited, n);
@@ -579,6 +582,10 @@ static bool PanelReset(DWORD locB, const char *panelName)
         return false;
     }
 
+    FT_SetLatencyTimer(ftHandle, 2);
+    FT_SetUSBParameters(ftHandle, 4096, 4096);
+    FT4222_SetClock(ftHandle, SYS_CLK_80);
+
     gpioDir[0] = GPIO_OUTPUT;
     gpioDir[1] = GPIO_OUTPUT;
     gpioDir[2] = GPIO_OUTPUT;
@@ -673,6 +680,10 @@ static int ProcessPanel(int panelIdx, Mode mode)
         return 1;
     }
 
+    FT_SetLatencyTimer(ftHandle, 2);
+    FT_SetUSBParameters(ftHandle, 4096, 4096);
+    FT4222_SetClock(ftHandle, SYS_CLK_80);
+
     ft4222Status = FT4222_I2CMaster_Init(ftHandle, I2C_KBPS);
     if (ft4222Status != FT4222_OK)
     {
@@ -706,6 +717,22 @@ static int ProcessPanel(int panelIdx, Mode mode)
     return (failCount == 0) ? 0 : 1;
 }
 
+/* ======================================================================
+   pthread 雙執行緒平行處理
+====================================================================== */
+typedef struct {
+    int  panelIdx;
+    Mode mode;
+    int  result;
+} PanelThreadArg;
+
+static void *I2CPanelThread(void *arg)
+{
+    PanelThreadArg *p = (PanelThreadArg *)arg;
+    p->result = ProcessPanel(p->panelIdx, p->mode);
+    return NULL;
+}
+
 /* ====================================================================== */
 static void Usage(const char *prog)
 {
@@ -720,7 +747,7 @@ static void Usage(const char *prog)
         "  --usb <X-Y.Z>     依實體 USB 埠位指定 (可重複)\n"
         "  --no-reset        略過 PanelReset\n"
         "  --gamma           額外寫入內建 Gamma_Table (預設關閉)\n"
-        "  --delay <ms>      每筆指令間隔,預設 20\n"
+        "  --delay <ms>      每筆指令間隔,預設 0.1 (原本為 20)\n"
         "  pbi | fd          初始化表格模式,預設 pbi\n"
         "\n"
         "內建 panel 對照表 (要改請修改原始碼 g_panelMap[] 後重新編譯):\n",
@@ -796,17 +823,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    /* ---------- 列舉裝置 ---------- */
-    if (EnumerateChipsStable() <= 0)
-        return 0xFF;
-
-    if (doList)
-    {
-        ListPanels();
-        return 0;
-    }
-
-    /* ---------- --usb 換算成 index ---------- */
+    /* ---------- --usb 與 --all 換算成 index ---------- */
     for (i = 0; i < wantUsbCount; i++)
     {
         int j, hit = 0;
@@ -821,23 +838,67 @@ int main(int argc, char *argv[])
         for (i = 0; i < PANEL_COUNT; i++)
             selected[i] = true;
 
+    /* ---------- 列舉裝置 ---------- */
+    if (EnumerateChipsStable(selectAll ? NULL : selected) <= 0)
+        return 0xFF;
+
+    if (doList)
+    {
+        ListPanels();
+        return 0;
+    }
+
     ListPanels();
 
-    /* ---------- 逐片序列執行 ---------- */
+    /* ---------- pthread 雙執行緒平行執行 ---------- */
     {
-        int any = 0;
+        int chosen = 0;
+        pthread_t threads[PANEL_COUNT];
+        PanelThreadArg threadArgs[PANEL_COUNT];
+        bool threadStarted[PANEL_COUNT];
+        memset(threadStarted, 0, sizeof(threadStarted));
+
+        for (i = 0; i < PANEL_COUNT; i++)
+            if (selected[i]) chosen++;
+
+        if (chosen == 0)
+        {
+            printf("[錯誤] 沒有選到任何 panel\n");
+            return 0xFF;
+        }
+
+        printf("\n=== 啟動平行燒錄 (%d 片 panel 同時執行) ===\n", chosen);
+
         for (i = 0; i < PANEL_COUNT; i++)
         {
             if (!selected[i])
                 continue;
-            any = 1;
-            if (ProcessPanel(i, mode) != 0)
-                result |= (1 << i);
+
+            threadArgs[i].panelIdx = i;
+            threadArgs[i].mode     = mode;
+            threadArgs[i].result   = 0;
+
+            if (pthread_create(&threads[i], NULL, I2CPanelThread, &threadArgs[i]) != 0)
+            {
+                printf("[%s][警告] 無法建立 pthread 執行緒,改為直接執行\n", g_panelMap[i].name);
+                threadArgs[i].result = ProcessPanel(i, mode);
+            }
+            else
+            {
+                threadStarted[i] = true;
+            }
         }
-        if (!any)
+
+        for (i = 0; i < PANEL_COUNT; i++)
         {
-            printf("[錯誤] 沒有選到任何 panel\n");
-            return 0xFF;
+            if (threadStarted[i])
+            {
+                pthread_join(threads[i], NULL);
+            }
+            if (selected[i] && threadArgs[i].result != 0)
+            {
+                result |= (1 << i);
+            }
         }
     }
 
