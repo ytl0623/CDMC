@@ -73,7 +73,7 @@ static const PanelMap g_panelMap[] = {
  * LEGACY_RESET_SEQ = 1 : 保留原本 2 圈 500ms 的目視序列 (約 2 秒/片)
  * LEGACY_RESET_SEQ = 0 : 精簡版 (約 0.15 秒/片)
  */
-#define LEGACY_RESET_SEQ    1
+#define LEGACY_RESET_SEQ    0
 #define RESET_HIGH_US       10000
 #define RESET_LOW_US        10000
 #define RESET_WAIT_US       120000
@@ -82,7 +82,7 @@ static const PanelMap g_panelMap[] = {
 #define ENUM_STEP_MS         200
 
 /* ---------------- 全域選項 ---------------- */
-static int  g_cmdDelayUs = 20000;      /* 對應 HAL_Delay(20) */
+static int  g_cmdDelayUs = 3000;      /* 對應 HAL_Delay(20) */
 static bool g_doReset    = true;
 static bool g_doGamma    = false;
 
