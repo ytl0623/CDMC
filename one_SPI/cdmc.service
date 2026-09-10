@@ -1,12 +1,12 @@
+# sudo cp cdmc.service /etc/systemd/system/cdmc.service
+# sudo systemctl daemon-reload
+# sudo systemctl enable cdmc.service
+# sudo systemctl restart cdmc.service
+# sudo journalctl -u cdmc.service -f
+
 [Unit]
-Description=CDMC Control Daemon
-# 等桌面 (gdm) 起來、建立好 /dev/fb0 之後才啟動!!!
-<<<<<<< HEAD
-After=gdm.service
-Wants=gdm.service
-=======
+Description=CDMC Daemon
 After=multi-user.target
->>>>>>> USA
 Conflicts=cdmc-recv.service
 
 [Service]
@@ -20,8 +20,4 @@ StandardOutput=journal
 StandardError=journal
 
 [Install]
-<<<<<<< HEAD
-WantedBy=graphical.target
-=======
 WantedBy=multi-user.target
->>>>>>> USA
