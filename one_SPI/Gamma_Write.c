@@ -1,5 +1,5 @@
 /*
- gcc -O2 -Wall -o Gamma_Write Gamma_Write.c \
+gcc -O2 -Wall -o Gamma_Write Gamma_Write.c \
       -L. \
       -lft4222 -lftd2xx \
       -lpthread -lrt -ldl \
