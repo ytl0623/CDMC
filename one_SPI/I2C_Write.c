@@ -23,6 +23,10 @@ gcc -O2 -Wall -o I2C_Write I2C_Write.c \
  * 離開碼:bitmask。bit0=第0片失敗, bit1=第1片失敗 ... 0 表示全部成功。
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -33,11 +37,34 @@ gcc -O2 -Wall -o I2C_Write I2C_Write.c \
 #include <ctype.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "ftd2xx.h"
 #include "libft4222.h"
 
 #include "RM69C00.h"
+
+/* ======================================================================
+   高精度計時輔助函式 (CLOCK_MONOTONIC，精度達奈秒/微秒級)
+====================================================================== */
+static inline struct timespec TimeNow(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts;
+}
+
+static inline double TimeDiffSec(struct timespec start, struct timespec end)
+{
+    return (double)(end.tv_sec - start.tv_sec) +
+           (double)(end.tv_nsec - start.tv_nsec) * 1e-9;
+}
+
+static inline double TimeDiffMs(struct timespec start, struct timespec end)
+{
+    return (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+           (double)(end.tv_nsec - start.tv_nsec) * 1e-6;
+}
 
 /* RM69C00.c 中的 Mode 定義在 main.h,這裡自行補上 */
 typedef enum { PBI = 0, FD = 1 } Mode;
@@ -451,9 +478,12 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
                          const uint8_t (*table)[ROW_STRIDE], size_t rows,
                          const char *tableName, const char *panelName)
 {
-    int    failCount  = 0;
-    int    consecFail = 0;
-    size_t i;
+    int             failCount  = 0;
+    int             consecFail = 0;
+    size_t          i;
+    size_t          validRows  = 0;
+    struct timespec tStart     = TimeNow();
+    double          pureI2cSec = 0.0;
 
     printf("[%s] === 開始寫入 %s (%zu 列) ===\n", panelName, tableName, rows);
 
@@ -470,6 +500,9 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
         if (len == 0xFF)                 /* 表格結束符號 */
             break;
 
+        validRows++;
+
+        struct timespec tCmd0 = TimeNow();
         if (len <= 1)
             rc = I2C_RandomWrite_1_Byte(ftHandle, slaveAddr, cmd, d0);
         else if (len == 2)
@@ -480,6 +513,8 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
                    panelName, i, len);
             continue;
         }
+        struct timespec tCmd1 = TimeNow();
+        pureI2cSec += TimeDiffSec(tCmd0, tCmd1);
 
         if (rc != 0)
         {
@@ -488,10 +523,13 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
                 /* 失敗多半是 bus 卡住,重試前先重置控制器 */
                 FT4222_I2CMaster_Reset(ftHandle);
 
+                struct timespec tRetry0 = TimeNow();
                 if (len <= 1)
                     rc = I2C_RandomWrite_1_Byte(ftHandle, slaveAddr, cmd, d0);
                 else
                     rc = I2C_RandomWrite_2_Byte(ftHandle, slaveAddr, cmd, d0, d1);
+                struct timespec tRetry1 = TimeNow();
+                pureI2cSec += TimeDiffSec(tRetry0, tRetry1);
 
                 if (rc == 0)
                     break;
@@ -533,8 +571,15 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
             usleep(g_cmdDelayUs);
     }
 
-    printf("[%s] === %s 寫入結束,失敗 %d 筆 ===\n",
-           panelName, tableName, failCount);
+    struct timespec tEnd = TimeNow();
+    double totalSec = TimeDiffSec(tStart, tEnd);
+    double totalMs  = TimeDiffMs(tStart, tEnd);
+    double pureMs   = pureI2cSec * 1000.0;
+    double avgMs    = (validRows > 0) ? (pureMs / validRows) : 0.0;
+
+    printf("[%s] === %s 寫入結束, 失敗 %d 筆, 耗時: %.6f 秒 (%.3f ms) [純 I2C: %.6f 秒 (%.3f ms), 平均每筆: %.3f ms] ===\n",
+           panelName, tableName, failCount,
+           totalSec, totalMs, pureI2cSec, pureMs, avgMs);
     return failCount;
 }
 
@@ -570,6 +615,7 @@ static int SendGammaTable(FT_HANDLE ftHandle, uint8 slaveAddr,
 ====================================================================== */
 static bool PanelReset(DWORD locB, const char *panelName)
 {
+    struct timespec tStart = TimeNow();
     FT_HANDLE ftHandle = NULL;
     FT_STATUS ftStatus;
     GPIO_Dir  gpioDir[4];
@@ -577,8 +623,9 @@ static bool PanelReset(DWORD locB, const char *panelName)
     ftStatus = FT_OpenEx((PVOID)(uintptr_t)locB, FT_OPEN_BY_LOCATION, &ftHandle);
     if (ftStatus != FT_OK)
     {
-        printf("[%s][錯誤] 無法開啟 GPIO 裝置 loc=0x%08X (code=%d)\n",
-               panelName, (unsigned)locB, (int)ftStatus);
+        struct timespec tEnd = TimeNow();
+        printf("[%s][錯誤] 無法開啟 GPIO 裝置 loc=0x%08X (code=%d) (耗時: %.6f 秒)\n",
+               panelName, (unsigned)locB, (int)ftStatus, TimeDiffSec(tStart, tEnd));
         return false;
     }
 
@@ -622,6 +669,10 @@ static bool PanelReset(DWORD locB, const char *panelName)
 
     FT4222_UnInitialize(ftHandle);
     FT_Close(ftHandle);
+
+    struct timespec tEnd = TimeNow();
+    printf("[%s] PanelReset 完成, 耗時: %.6f 秒 (%.3f ms)\n",
+           panelName, TimeDiffSec(tStart, tEnd), TimeDiffMs(tStart, tEnd));
     return true;
 }
 
@@ -631,6 +682,7 @@ static bool PanelReset(DWORD locB, const char *panelName)
 ====================================================================== */
 static int ProcessPanel(int panelIdx, Mode mode)
 {
+    struct timespec tPanelStart = TimeNow();
     const PanelMap *m = &g_panelMap[panelIdx];
     FT_HANDLE       ftHandle = NULL;
     FT_STATUS       ftStatus;
@@ -648,15 +700,19 @@ static int ProcessPanel(int panelIdx, Mode mode)
     chipIdx = FindChipByUsb(m->usb);
     if (chipIdx < 0)
     {
-        printf("[%s][錯誤] usb=%s 上找不到 FT4222,跳過\n", m->name, m->usb);
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] usb=%s 上找不到 FT4222,跳過 (耗時: %.6f 秒)\n",
+               m->name, m->usb, TimeDiffSec(tPanelStart, tPanelEnd));
         return 1;
     }
 
     c = &g_chip[chipIdx];
     if (!c->hasA || !c->hasB)
     {
-        printf("[%s][錯誤] interface 不完整 (A=%c B=%c),跳過\n",
-               m->name, c->hasA ? 'Y' : '-', c->hasB ? 'Y' : '-');
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] interface 不完整 (A=%c B=%c),跳過 (耗時: %.6f 秒)\n",
+               m->name, c->hasA ? 'Y' : '-', c->hasB ? 'Y' : '-',
+               TimeDiffSec(tPanelStart, tPanelEnd));
         return 1;
     }
 
@@ -664,7 +720,12 @@ static int ProcessPanel(int panelIdx, Mode mode)
     if (g_doReset)
     {
         if (!PanelReset(c->locB, m->name))
+        {
+            struct timespec tPanelEnd = TimeNow();
+            printf("[%s][錯誤] PanelReset 失敗, 中止此 panel (耗時: %.6f 秒)\n",
+                   m->name, TimeDiffSec(tPanelStart, tPanelEnd));
             return 1;
+        }
     }
     else
     {
@@ -675,8 +736,10 @@ static int ProcessPanel(int panelIdx, Mode mode)
     ftStatus = FT_OpenEx((PVOID)(uintptr_t)c->locA, FT_OPEN_BY_LOCATION, &ftHandle);
     if (ftStatus != FT_OK)
     {
-        printf("[%s][錯誤] 無法開啟 I2C 裝置 loc=0x%08X (code=%d)\n",
-               m->name, (unsigned)c->locA, (int)ftStatus);
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] 無法開啟 I2C 裝置 loc=0x%08X (code=%d) (耗時: %.6f 秒)\n",
+               m->name, (unsigned)c->locA, (int)ftStatus,
+               TimeDiffSec(tPanelStart, tPanelEnd));
         return 1;
     }
 
@@ -687,7 +750,9 @@ static int ProcessPanel(int panelIdx, Mode mode)
     ft4222Status = FT4222_I2CMaster_Init(ftHandle, I2C_KBPS);
     if (ft4222Status != FT4222_OK)
     {
-        printf("[%s][錯誤] I2C 初始化失敗: %d\n", m->name, ft4222Status);
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] I2C 初始化失敗: %d (耗時: %.6f 秒)\n",
+               m->name, ft4222Status, TimeDiffSec(tPanelStart, tPanelEnd));
         FT_Close(ftHandle);
         return 1;
     }
@@ -696,6 +761,9 @@ static int ProcessPanel(int panelIdx, Mode mode)
     rc = InitPanel(ftHandle, PANEL_ADDR_7BIT, mode, m->name);
     if (rc < 0)
     {
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] InitPanel 失敗 (耗時: %.6f 秒)\n",
+               m->name, TimeDiffSec(tPanelStart, tPanelEnd));
         FT4222_UnInitialize(ftHandle);
         FT_Close(ftHandle);
         return 1;
@@ -709,10 +777,14 @@ static int ProcessPanel(int panelIdx, Mode mode)
     FT4222_UnInitialize(ftHandle);
     FT_Close(ftHandle);
 
+    struct timespec tPanelEnd = TimeNow();
+    double panelSec = TimeDiffSec(tPanelStart, tPanelEnd);
+    double panelMs  = TimeDiffMs(tPanelStart, tPanelEnd);
+
     if (failCount == 0)
-        printf("[%s] 全部指令寫入成功。\n", m->name);
+        printf("[%s] 全部指令寫入成功, 耗時: %.6f 秒 (%.3f ms)。\n", m->name, panelSec, panelMs);
     else
-        printf("[%s] 共有 %d 筆指令寫入失敗。\n", m->name, failCount);
+        printf("[%s] 共有 %d 筆指令寫入失敗, 耗時: %.6f 秒 (%.3f ms)。\n", m->name, failCount, panelSec, panelMs);
 
     return (failCount == 0) ? 0 : 1;
 }
@@ -763,6 +835,7 @@ static void Usage(const char *prog)
 
 int main(int argc, char *argv[])
 {
+    struct timespec tStartMain = TimeNow();
     Mode        mode      = PBI;
     bool        doList    = false;
     bool        selectAll = true;
@@ -867,6 +940,7 @@ int main(int argc, char *argv[])
             return 0xFF;
         }
 
+        struct timespec tBurnStart = TimeNow();
         printf("\n=== 啟動平行燒錄 (%d 片 panel 同時執行) ===\n", chosen);
 
         for (i = 0; i < PANEL_COUNT; i++)
@@ -900,6 +974,10 @@ int main(int argc, char *argv[])
                 result |= (1 << i);
             }
         }
+
+        struct timespec tBurnEnd = TimeNow();
+        printf("\n=== 平行燒錄完成, 總耗時: %.6f 秒 (%.3f ms) ===\n",
+               TimeDiffSec(tBurnStart, tBurnEnd), TimeDiffMs(tBurnStart, tBurnEnd));
     }
 
     printf("\n==============================================\n");
@@ -913,7 +991,10 @@ int main(int argc, char *argv[])
                 printf(" %s", g_panelMap[i].name);
         printf("\n");
     }
-    printf("操作完成,設備已關閉。\n");
+
+    struct timespec tMainEnd = TimeNow();
+    printf("操作完成,設備已關閉, 程式總執行時間: %.6f 秒 (%.3f ms)。\n",
+           TimeDiffSec(tStartMain, tMainEnd), TimeDiffMs(tStartMain, tMainEnd));
 
     return result;
 }

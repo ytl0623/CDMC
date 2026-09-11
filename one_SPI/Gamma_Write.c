@@ -6,7 +6,7 @@ gcc -O2 -Wall -o Gamma_Write Gamma_Write.c \
       -Wl,-rpath,.
 
  *   sudo ./Gamma_Write --list
- *   sudo ./Gamma_Write --all                     依內建對照表逐片燒
+ *   sudo ./Gamma_Write --all
  *   sudo ./Gamma_Write --panel 0
  *   sudo ./Gamma_Write --panel 1 --csv other.csv
  *   sudo ./Gamma_Write --usb 1-2.1
@@ -22,6 +22,10 @@ gcc -O2 -Wall -o Gamma_Write Gamma_Write.c \
  * 離開碼:bitmask。bit0=第0片失敗 ... 0 表示全部成功。
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -32,9 +36,32 @@ gcc -O2 -Wall -o Gamma_Write Gamma_Write.c \
 #include <ctype.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "ftd2xx.h"
 #include "libft4222.h"
+
+/* ======================================================================
+   高精度計時輔助函式 (CLOCK_MONOTONIC，精度達奈秒/微秒級)
+====================================================================== */
+static inline struct timespec TimeNow(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts;
+}
+
+static inline double TimeDiffSec(struct timespec start, struct timespec end)
+{
+    return (double)(end.tv_sec - start.tv_sec) +
+           (double)(end.tv_nsec - start.tv_nsec) * 1e-9;
+}
+
+static inline double TimeDiffMs(struct timespec start, struct timespec end)
+{
+    return (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+           (double)(end.tv_nsec - start.tv_nsec) * 1e-6;
+}
 
 /* ======================================================================
    【要改就改這裡】Panel 對照表
@@ -415,6 +442,7 @@ static void GammaFree(GammaSet *g)
 
 static int LoadGammaCsv(const char *path, GammaSet *g)
 {
+    struct timespec tLoadStart = TimeNow();
     FILE  *f;
     char   line[512];
     size_t n = 0;
@@ -552,9 +580,11 @@ static int LoadGammaCsv(const char *path, GammaSet *g)
         return -1;
     }
 
-    printf("[提示] 載入 %s:%zu 筆指令%s%s\n", path, n,
+    struct timespec tLoadEnd = TimeNow();
+    printf("[提示] 載入 %s:%zu 筆指令%s%s, 耗時: %.6f 秒 (%.3f ms)\n", path, n,
            sawEnd ? "(遇到結束符號)" : "",
-           bad ? "(有錯誤行被略過)" : "");
+           bad ? "(有錯誤行被略過)" : "",
+           TimeDiffSec(tLoadStart, tLoadEnd), TimeDiffMs(tLoadStart, tLoadEnd));
     return 0;
 }
 
@@ -584,9 +614,12 @@ static int I2C_Write2(FT_HANDLE h, uint8 addr, uint8 cmd, uint8 d0, uint8 d1)
 static int SendTable(FT_HANDLE h, uint8 addr, const GammaSet *g,
                      const char *panelName)
 {
-    int    failCount  = 0;
-    int    consecFail = 0;
-    size_t i;
+    int             failCount  = 0;
+    int             consecFail = 0;
+    size_t          i;
+    size_t          validRows  = 0;
+    struct timespec tStart     = TimeNow();
+    double          pureI2cSec = 0.0;
 
     printf("[%s] === 開始寫入 Gamma (%s) ===\n", panelName, g->src);
 
@@ -599,6 +632,8 @@ static int SendTable(FT_HANDLE h, uint8 addr, const GammaSet *g,
         if (len == 0xFF)
             break;
 
+        validRows++;
+
         if (g_dryRun)
         {
             if (len == 1)
@@ -608,16 +643,22 @@ static int SendTable(FT_HANDLE h, uint8 addr, const GammaSet *g,
             continue;
         }
 
+        struct timespec tCmd0 = TimeNow();
         rc = (len == 1) ? I2C_Write1(h, addr, cmd, d0)
                         : I2C_Write2(h, addr, cmd, d0, d1);
+        struct timespec tCmd1 = TimeNow();
+        pureI2cSec += TimeDiffSec(tCmd0, tCmd1);
 
         if (rc != 0)
         {
             for (retry = 0; retry < WRITE_RETRY; retry++)
             {
                 FT4222_I2CMaster_Reset(h);
+                struct timespec tRetry0 = TimeNow();
                 rc = (len == 1) ? I2C_Write1(h, addr, cmd, d0)
                                 : I2C_Write2(h, addr, cmd, d0, d1);
+                struct timespec tRetry1 = TimeNow();
+                pureI2cSec += TimeDiffSec(tRetry0, tRetry1);
                 if (rc == 0)
                     break;
             }
@@ -653,7 +694,23 @@ static int SendTable(FT_HANDLE h, uint8 addr, const GammaSet *g,
             usleep(g_cmdDelayUs);
     }
 
-    printf("[%s] === Gamma 寫入結束,失敗 %d 筆 ===\n", panelName, failCount);
+    struct timespec tEnd = TimeNow();
+    double totalSec = TimeDiffSec(tStart, tEnd);
+    double totalMs  = TimeDiffMs(tStart, tEnd);
+    double pureMs   = pureI2cSec * 1000.0;
+    double avgMs    = (validRows > 0) ? (pureMs / validRows) : 0.0;
+
+    if (g_dryRun)
+    {
+        printf("[%s] === Gamma 模擬寫入結束, 耗時: %.6f 秒 (%.3f ms) ===\n",
+               panelName, totalSec, totalMs);
+    }
+    else
+    {
+        printf("[%s] === Gamma 寫入結束, 失敗 %d 筆, 耗時: %.6f 秒 (%.3f ms) [純 I2C: %.6f 秒 (%.3f ms), 平均每筆: %.3f ms] ===\n",
+               panelName, failCount,
+               totalSec, totalMs, pureI2cSec, pureMs, avgMs);
+    }
     return failCount;
 }
 
@@ -662,6 +719,7 @@ static int SendTable(FT_HANDLE h, uint8 addr, const GammaSet *g,
 ====================================================================== */
 static int ProcessPanel(int panelIdx, const char *csvOverride)
 {
+    struct timespec tPanelStart = TimeNow();
     const PanelMap *m = &g_panelMap[panelIdx];
     const char     *csv = csvOverride ? csvOverride : m->csv;
     FT_HANDLE       ftHandle = NULL;
@@ -674,19 +732,31 @@ static int ProcessPanel(int panelIdx, const char *csvOverride)
     printf("──────────────────────────────────────────────\n");
 
     if (LoadGammaCsv(csv, &g) != 0)
+    {
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] 載入 CSV 失敗 (耗時: %.6f 秒)\n",
+               m->name, TimeDiffSec(tPanelStart, tPanelEnd));
         return 1;
+    }
 
     if (g_dryRun)
     {
         failCount = SendTable(NULL, 0, &g, m->name);
         GammaFree(&g);
+        struct timespec tPanelEnd = TimeNow();
+        double panelSec = TimeDiffSec(tPanelStart, tPanelEnd);
+        double panelMs  = TimeDiffMs(tPanelStart, tPanelEnd);
+        printf("[%s] Gamma 模擬完成, 耗時: %.6f 秒 (%.3f ms)。\n",
+               m->name, panelSec, panelMs);
         return failCount ? 1 : 0;
     }
 
     chipIdx = FindChipByUsb(m->usb);
     if (chipIdx < 0 || !g_chip[chipIdx].hasA)
     {
-        printf("[%s][錯誤] usb=%s 上找不到 FT4222,跳過\n", m->name, m->usb);
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] usb=%s 上找不到 FT4222,跳過 (耗時: %.6f 秒)\n",
+               m->name, m->usb, TimeDiffSec(tPanelStart, tPanelEnd));
         GammaFree(&g);
         return 1;
     }
@@ -694,8 +764,9 @@ static int ProcessPanel(int panelIdx, const char *csvOverride)
     if (FT_OpenEx((PVOID)(uintptr_t)g_chip[chipIdx].locA, FT_OPEN_BY_LOCATION,
                   &ftHandle) != FT_OK)
     {
-        printf("[%s][錯誤] 無法開啟 I2C 裝置 loc=0x%08X\n",
-               m->name, (unsigned)g_chip[chipIdx].locA);
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] 無法開啟 I2C 裝置 loc=0x%08X (耗時: %.6f 秒)\n",
+               m->name, (unsigned)g_chip[chipIdx].locA, TimeDiffSec(tPanelStart, tPanelEnd));
         GammaFree(&g);
         return 1;
     }
@@ -706,7 +777,9 @@ static int ProcessPanel(int panelIdx, const char *csvOverride)
 
     if (FT4222_I2CMaster_Init(ftHandle, I2C_KBPS) != FT4222_OK)
     {
-        printf("[%s][錯誤] I2C 初始化失敗\n", m->name);
+        struct timespec tPanelEnd = TimeNow();
+        printf("[%s][錯誤] I2C 初始化失敗 (耗時: %.6f 秒)\n",
+               m->name, TimeDiffSec(tPanelStart, tPanelEnd));
         FT_Close(ftHandle);
         GammaFree(&g);
         return 1;
@@ -718,10 +791,14 @@ static int ProcessPanel(int panelIdx, const char *csvOverride)
     FT_Close(ftHandle);
     GammaFree(&g);
 
+    struct timespec tPanelEnd = TimeNow();
+    double panelSec = TimeDiffSec(tPanelStart, tPanelEnd);
+    double panelMs  = TimeDiffMs(tPanelStart, tPanelEnd);
+
     if (failCount == 0)
-        printf("[%s] Gamma 全部寫入成功。\n", m->name);
+        printf("[%s] Gamma 全部寫入成功, 耗時: %.6f 秒 (%.3f ms)。\n", m->name, panelSec, panelMs);
     else
-        printf("[%s] 共有 %d 筆失敗。\n", m->name, failCount);
+        printf("[%s] 共有 %d 筆失敗, 耗時: %.6f 秒 (%.3f ms)。\n", m->name, failCount, panelSec, panelMs);
 
     return failCount ? 1 : 0;
 }
@@ -770,6 +847,7 @@ static void Usage(const char *prog)
 
 int main(int argc, char *argv[])
 {
+    struct timespec tStartMain = TimeNow();
     bool        doList    = false;
     bool        selectAll = true;
     bool        selected[PANEL_COUNT];
@@ -875,6 +953,7 @@ int main(int argc, char *argv[])
             printf("[警告] --csv 會套用到 %d 片 panel,"
                    "各片 gamma 不同時請改用 --panel 逐片指定\n", chosen);
 
+        struct timespec tBurnStart = TimeNow();
         printf("\n=== 啟動平行燒錄 (%d 片 panel 同時執行) ===\n", chosen);
 
         for (i = 0; i < PANEL_COUNT; i++)
@@ -908,6 +987,10 @@ int main(int argc, char *argv[])
                 result |= (1 << i);
             }
         }
+
+        struct timespec tBurnEnd = TimeNow();
+        printf("\n=== 平行燒錄完成, 總耗時: %.6f 秒 (%.3f ms) ===\n",
+               TimeDiffSec(tBurnStart, tBurnEnd), TimeDiffMs(tBurnStart, tBurnEnd));
     }
 
     printf("\n==============================================\n");
@@ -921,6 +1004,10 @@ int main(int argc, char *argv[])
                 printf(" %s", g_panelMap[i].name);
         printf("\n");
     }
+
+    struct timespec tMainEnd = TimeNow();
+    printf("操作完成, 程式總執行時間: %.6f 秒 (%.3f ms)。\n",
+           TimeDiffSec(tStartMain, tMainEnd), TimeDiffMs(tStartMain, tMainEnd));
 
     return result;
 }
