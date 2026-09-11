@@ -1,9 +1,9 @@
 /*
 gcc -O2 -Wall -o I2C_Write I2C_Write.c \
-      -L. \
-      -lft4222 -lftd2xx \
-      -lpthread -lrt -ldl \
-      -Wl,-rpath,.
+    -L. \
+    -lft4222 -lftd2xx \
+    -lpthread -lrt -ldl \
+    -Wl,-rpath,.
 
  *   sudo ./I2C_Write --list                 列出對照表與偵測結果
  *   sudo ./I2C_Write --all                  兩片都燒 (PBI 模式)
@@ -14,7 +14,6 @@ gcc -O2 -Wall -o I2C_Write I2C_Write.c \
  *
  * 其他選項:
  *   --no-reset        略過 PanelReset
- *   --gamma           額外寫入內建 Gamma_Table (預設關閉)
  *   --delay <ms>      每筆指令間隔 (預設 20)
  *
  * panel 編號由下方 g_panelMap[] 的實體 USB 埠位決定,
@@ -66,16 +65,8 @@ static inline double TimeDiffMs(struct timespec start, struct timespec end)
            (double)(end.tv_nsec - start.tv_nsec) * 1e-6;
 }
 
-/* RM69C00.c 中的 Mode 定義在 main.h,這裡自行補上 */
 typedef enum { PBI = 0, FD = 1 } Mode;
 
-/* ======================================================================
-   【要改就改這裡】Panel 對照表
-   usb  : dmesg -w / lsusb -t 顯示的實體埠位,例如 1-2.1
-   name : 顯示名稱
-   表格順序即 panel 編號:第 0 列 = --panel 0
-   ※ 請與 Gamma_Write.c 的 g_panelMap[] 保持一致
-====================================================================== */
 typedef struct {
     const char *usb;
     const char *name;
@@ -112,7 +103,6 @@ static const PanelMap g_panelMap[] = {
 /* ---------------- 全域選項 ---------------- */
 static int  g_cmdDelayUs = 100;
 static bool g_doReset    = true;
-static bool g_doGamma    = false;
 
 /* ======================================================================
    sysfs:找出每顆 FT4222 的實體 USB 埠位
@@ -602,13 +592,6 @@ static int InitPanel(FT_HANDLE ftHandle, uint8 slaveAddr, Mode m,
     }
 }
 
-static int SendGammaTable(FT_HANDLE ftHandle, uint8 slaveAddr,
-                          const char *panelName)
-{
-    return SendInitTable(ftHandle, slaveAddr,
-                         (const uint8_t (*)[ROW_STRIDE])Gamma_Table,
-                         TABLE_ROWS(Gamma_Table), "Gamma_Table", panelName);
-}
 
 /* ======================================================================
    Reset:使用該顆晶片的 B interface
@@ -677,7 +660,7 @@ static bool PanelReset(DWORD locB, const char *panelName)
 }
 
 /* ======================================================================
-   單片完整流程:reset → I2C init → gamma
+   單片完整流程:reset → I2C init
    回傳 0 = 成功
 ====================================================================== */
 static int ProcessPanel(int panelIdx, Mode mode)
@@ -723,7 +706,7 @@ static int ProcessPanel(int panelIdx, Mode mode)
         {
             struct timespec tPanelEnd = TimeNow();
             printf("[%s][錯誤] PanelReset 失敗, 中止此 panel (耗時: %.6f 秒)\n",
-                   m->name, TimeDiffSec(tPanelStart, tPanelEnd));
+               m->name, TimeDiffSec(tPanelStart, tPanelEnd));
             return 1;
         }
     }
@@ -770,9 +753,6 @@ static int ProcessPanel(int panelIdx, Mode mode)
     }
     failCount += rc;
 
-    if (g_doGamma)
-        failCount += SendGammaTable(ftHandle, PANEL_ADDR_7BIT, m->name);
-
     /* ---------- 4. 釋放資源 ---------- */
     FT4222_UnInitialize(ftHandle);
     FT_Close(ftHandle);
@@ -818,7 +798,6 @@ static void Usage(const char *prog)
         "  --panel <N>       只燒錄第 N 片 (可重複)\n"
         "  --usb <X-Y.Z>     依實體 USB 埠位指定 (可重複)\n"
         "  --no-reset        略過 PanelReset\n"
-        "  --gamma           額外寫入內建 Gamma_Table (預設關閉)\n"
         "  --delay <ms>      每筆指令間隔,預設 0.1 (原本為 20)\n"
         "  pbi | fd          初始化表格模式,預設 pbi\n"
         "\n"
@@ -860,7 +839,6 @@ int main(int argc, char *argv[])
         else if (strcmp(a, "--list") == 0)      doList = true;
         else if (strcmp(a, "--all") == 0)       selectAll = true;
         else if (strcmp(a, "--no-reset") == 0)  g_doReset = false;
-        else if (strcmp(a, "--gamma") == 0)     g_doGamma = true;
         else if (strcmp(a, "--panel") == 0 && i + 1 < argc)
         {
             int idx = atoi(argv[++i]);

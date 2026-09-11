@@ -2,10 +2,10 @@ import os
 import struct
 
 # ===== 參數 =====
-WIDTH, HEIGHT = 1036, 1320
+WIDTH, HEIGHT = 1036, 660
 GRAYS = [24, 32, 64, 96, 128, 192, 224, 255]
 MODE = "solid"          # "solid" 或 "bar"
-OUT_DIR = "./"
+OUT_DIR = "./" + str(WIDTH) + "x" + str(HEIGHT)
 
 # R, G, B 三通道的開關遮罩
 CHANNELS = {

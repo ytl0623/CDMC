@@ -63,13 +63,6 @@ static inline double TimeDiffMs(struct timespec start, struct timespec end)
            (double)(end.tv_nsec - start.tv_nsec) * 1e-6;
 }
 
-/* ======================================================================
-   【要改就改這裡】Panel 對照表
-   usb  : dmesg -w / lsusb -t 顯示的實體埠位,例如 1-2.1
-   name  : 顯示名稱
-   csv   : 該片預設的 gamma 檔
-   表格順序即 panel 編號:第 0 列 = --panel 0
-====================================================================== */
 typedef struct {
     const char *usb;
     const char *name;
