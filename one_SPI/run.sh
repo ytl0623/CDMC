@@ -18,7 +18,12 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 # 三個執行檔都在 ?
-for f in uart SPIwrite cdmc_bin_to_bmp; do
+SPI_BIN="SPI_Write"
+if [ ! -x "$WORK_DIR/$SPI_BIN" ] && [ -x "$WORK_DIR/SPIwrite" ]; then
+    SPI_BIN="SPIwrite"
+fi
+
+for f in uart "$SPI_BIN" cdmc_bin_to_bmp; do
     if [ ! -x "$WORK_DIR/$f" ]; then
         echo "[ERROR] 找不到或無執行權限: $f"
         exit 1
@@ -51,7 +56,7 @@ echo "[OK] 收到 $ACTUAL_SIZE bytes" | tee -a "$LOG"
 
 # ---------- Step 3: SPI 燒錄 ----------
 echo -e "\n[3/4] SPI Flash 燒錄..." | tee -a "$LOG"
-"$WORK_DIR/SPIwrite" "$BIN_FILE" 2>&1 | tee -a "$LOG"
+"$WORK_DIR/$SPI_BIN" "$BIN_FILE" 2>&1 | tee -a "$LOG"
 SPI_RC=${PIPESTATUS[0]}
 if [ $SPI_RC -ne 0 ]; then
     echo "[FATAL] SPI 燒錄/驗證失敗 (rc=$SPI_RC)" | tee -a "$LOG"

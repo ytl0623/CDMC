@@ -969,11 +969,11 @@ int main() {
 
     // 啟動時先讀一次 SPI Flash
     {
-        int rc = run_cmd("STARTUP_SPI_READ", "./SPIread", 10);
+        int rc = run_cmd("STARTUP_SPI_READ", "./SPI_Read", 10);
         if (rc != 0)
-            fprintf(stderr, "[WARN] 啟動讀取 SPIread 失敗 (code=%d)，繼續啟動\n", rc);
+            fprintf(stderr, "[WARN] 啟動讀取 SPI_Read 失敗 (code=%d)，繼續啟動\n", rc);
         else
-            fprintf(stderr, "[OK  ] 啟動讀取 SPIread 完成\n");
+            fprintf(stderr, "[OK  ] 啟動讀取 SPI_Read 完成\n");
     }
 
     read_drm_hotplug(g_uevt);
@@ -1110,7 +1110,7 @@ int main() {
 
         case CMD_SPI_WRITE:
         {
-            int rc = run_cmd("SPI_WRITE", "./SPIwrite test.bin", 30);
+            int rc = run_cmd("SPI_WRITE", "./SPI_Write test.bin", 30);
             delay_before_ack();
             send_result(g_fd, frame, rc == 0);
             break;

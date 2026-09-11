@@ -27,4 +27,7 @@ TestResults.xml
 *.pack
 *.mp4
 *.csv
+!05*.csv
 *.bmp
+*.bin
+!test.bin

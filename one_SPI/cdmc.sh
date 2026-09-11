@@ -11,9 +11,13 @@ PROJ_DIR="/home/auo/Desktop/CDMC/one_SPI"
 UART_SRC="uart2.cpp"
 UART_BIN="uart"
 
-# SPI
-SPI_SRC="SPI_write.c"
-SPI_BIN="SPIwrite"
+# SPI Write
+SPI_SRC="SPI_Write.c"
+SPI_BIN="SPI_Write"
+
+# SPI Read
+SPI_READ_SRC="SPI_Read.c"
+SPI_READ_BIN="SPI_Read"
 
 # CDMC
 CDMC_SRC="cdmc.cpp"
@@ -51,12 +55,21 @@ echo "[1] Building ${UART_BIN} ..."
 g++ -O3 -Wall "${UART_SRC}" -o "${UART_BIN}" -lpthread
 echo "      OK -> ${PROJ_DIR}/${UART_BIN}"
 
-# SPI
+# SPI Write
 echo
 echo "[2] Building ${SPI_BIN} ..."
-gcc -o "${SPI_BIN}" "${SPI_SRC}" \
+gcc -O2 -Wall -o "${SPI_BIN}" "${SPI_SRC}" \
     -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
+ln -sf "${SPI_BIN}" "SPIwrite" 2>/dev/null || true
 echo "      OK -> ${PROJ_DIR}/${SPI_BIN}"
+
+# SPI Read
+echo
+echo "[2-1] Building ${SPI_READ_BIN} ..."
+gcc -O2 -Wall -o "${SPI_READ_BIN}" "${SPI_READ_SRC}" \
+    -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
+ln -sf "${SPI_READ_BIN}" "SPIread" 2>/dev/null || true
+echo "      OK -> ${PROJ_DIR}/${SPI_READ_BIN}"
 
 # CDMC
 echo
