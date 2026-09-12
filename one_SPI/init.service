@@ -17,10 +17,9 @@ User=root
 WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
 Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
 
-# 給 FT4222 一點列舉時間(視實測調整)
 ExecStartPre=/bin/sleep 1
-
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/I2C_Write
+ExecStart=/bin/sleep 0.5
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
 
 TimeoutStartSec=600
