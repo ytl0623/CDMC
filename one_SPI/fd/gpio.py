@@ -7,9 +7,13 @@ Bear FD mode pattern 切換
 訊號來源:/dev/ttyACM0 (Microchip 04d8:003f CDC)
 """
 
-import serial
-import serial.tools.list_ports
+try:
+    import serial
+    import serial.tools.list_ports
+except ImportError:
+    serial = None
 import time
+import socket
 
 VID, PID = 0x04D8, 0x003F
 BAUD = 9600
@@ -56,12 +60,28 @@ class PatternState:
                 f"| 灰階 {self.g_idx[n]+1}/{len(self.grays)}")
 
 
+def send_pattern(pattern_name):
+    """將 pattern (如 W255, W63, GrayRamp 等) 傳送至 main.py (IPC port 18888) 顯示"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        s.connect(("127.0.0.1", 18888))
+        s.sendall(f"BMP {pattern_name}\n".encode("utf-8"))
+        res = s.recv(1024)
+        s.close()
+        return b"OK" in res
+    except Exception:
+        return False
+
+
 def apply_pattern(state, changed):
     tag = {"brightness": "[B]", "gray": "[G]", "init": "[I]"}[changed]
     print(f"{time.strftime('%H:%M:%S')} {tag} {state.describe()}", flush=True)
+    # 傳送指定 pattern BMP 至 main.py 顯示
+    send_pattern(state.gray)
     # TODO 實機動作:
     #   set_dbv(NITS_TO_DBV[state.nits])     # 等 CW 給 DBV / PWCK width
-    #   send_pattern(state.gray)
+
 
 
 # ---------- 去彈跳 ----------
@@ -92,6 +112,8 @@ def handle_token(tok, state):
 # ---------- 序列埠 ----------
 
 def find_port():
+    if not serial:
+        return None
     for p in serial.tools.list_ports.comports():
         if p.vid == VID and p.pid == PID:
             return p.device
@@ -99,6 +121,10 @@ def find_port():
 
 def open_port():
     while True:
+        if not serial:
+            print("未安裝 pyserial 模組，請先安裝：pip install pyserial", flush=True)
+            time.sleep(2)
+            continue
         dev = find_port() or "/dev/ttyACM0"
         try:
             s = serial.Serial(dev, BAUD, timeout=0.02)
