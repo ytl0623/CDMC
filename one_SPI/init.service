@@ -8,7 +8,7 @@
 Description=Panel Init
 After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
-Before=dbv.service
+Before=dbv.service cdmc.service
 
 [Service]
 Type=oneshot

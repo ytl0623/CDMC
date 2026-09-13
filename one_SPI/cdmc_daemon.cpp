@@ -13,68 +13,46 @@
 #include <unistd.h>
 #include <termios.h>
 #include <sys/wait.h>
-#include <sys/reboot.h>
-#include <signal.h>
 #include <sys/ioctl.h>
-#include <linux/kd.h>
 #include <dirent.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <linux/netlink.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
 
-static const char*   PORT      = "/dev/ttyUSB0";
-static const speed_t BAUD      = B3000000;
-static const char*   WORK_DIR  = "/home/auo/Desktop/CDMC/one_SPI";
-static const char*   FB_DEV    = "/dev/fb0";
-static const char*   BMP_DIR   = "./test";
-static const int     BMP_MAX   = 4;
+static const char*   PORT         = "/dev/ttyUSB0";
+static const speed_t BAUD         = B3000000;
+static const char*   WORK_DIR     = "/home/auo/Desktop/CDMC/one_SPI";
+static const char*   MAIN_PY_PATH = "/home/auo/Desktop/CDMC/one_SPI/main.py";
+static const char*   BMP_DIR      = "/home/auo/Desktop/CDMC/one_SPI/test";
+static const int     BMP_MIN      = 1;
+static const int     BMP_MAX      = 4;
 
-#define USE_VT_GRAPHICS 1
+static const int     I2C_WRITE_TIMEOUT_SEC = 30;
+static const int     POLL_TIMEOUT_MS  = 1000;
 
-static const char*   PANEL_MODE = "1036x660";
-static const int EXPECT_PANELS       = 1;
-static const int PANEL_STABLE_MS     = 400;
-static const int STARTUP_STABLE_MS   = 3000;
-
-static const int I2C_WRITE_TIMEOUT_SEC = 30;
-
-static const int HOTPLUG_SETTLE_MS   = 300;
-static const int HOTPLUG_CONFIRM_MS  = 4000;
-static const int HOTPLUG_RETRY_MS    = 60;
-static const int PANEL_SETTLE_MS     = 0;
-static const int SELF_EVENT_COOLDOWN_MS = 5000;
-static const int PANEL_WAIT_SEC   = 8;
-static const int POLL_TIMEOUT_MS  = 1000;
-
-static const int SERIAL_RETRY_MS     = 1000;
-static const int UART_REOPEN_WAIT_MS = 15000;
-
-#define USE_XRANDR_DETECT 0
-static const int X_REPROBE_MS = 15000;
-#define USE_EDID_CHECK 1
-#define REQUIRE_MODE_MATCH 1
-#define BLIND_BURN_ON_HOTPLUG 1
-#define PANEL_DEBUG_DUMP 1
+static const int     SERIAL_RETRY_MS     = 1000;
+static const int     UART_REOPEN_WAIT_MS = 15000;
 
 #define MAX_PANELS 8
 
-static const uint8_t CMD_RESET     = 0x00;
-static const uint8_t CMD_UART_RECV = 0x01;
-static const uint8_t CMD_SPI_WRITE = 0x02;
-static const uint8_t CMD_FLASH2BMP = 0x03;
+static const uint8_t CMD_RESET        = 0x00;
+static const uint8_t CMD_UART_RECV    = 0x01;
+static const uint8_t CMD_SPI_WRITE    = 0x02;
 
-static const uint8_t CMD_SET_R     = 0x04;
-static const uint8_t CMD_SET_G     = 0x05;
-static const uint8_t CMD_SHOW_RGB  = 0x06;
+// 0x04 / 0x05 / 0x06 先註解
+// static const uint8_t CMD_SET_R        = 0x04;
+// static const uint8_t CMD_SET_G        = 0x05;
+// static const uint8_t CMD_SHOW_RGB     = 0x06;
 
-static const uint8_t CMD_SET_R_ORI = 0x07;
-static const uint8_t CMD_SET_G_ORI = 0x08;
-static const uint8_t CMD_SHOW_ORI  = 0x09;
+// 0x07 / 0x08 / 0x09: 暫存 R、G 值，收到 B 值後透過 Socket IPC（端口 18888）或啟動 main.py 顯示純色
+static const uint8_t CMD_SET_R_ORI    = 0x07;
+static const uint8_t CMD_SET_G_ORI    = 0x08;
+static const uint8_t CMD_SHOW_ORI     = 0x09;
 
-static const uint8_t CMD_SHOW_BMP  = 0x0A;
+static const uint8_t CMD_SHOW_BMP     = 0x0A;
 static const uint8_t CMD_ENTER_UPDATE = 0x0B;
-
-#define RESET_DOES_REBOOT 0
 
 // ─── 單調時鐘 ─────────────────────────────────────
 static int64_t now_ms() {
@@ -148,14 +126,14 @@ static void try_open_serial() {
         g_wait_logged = false;
         fprintf(stderr, "[OK  ] %s 已開啟\n", PORT);
     } else if (!g_wait_logged) {
-        fprintf(stderr, "[WAIT] 等待 %s 出現（DP 燒錄功能不受影響）...\n", PORT);
+        fprintf(stderr, "[WAIT] 等待 %s 出現...\n", PORT);
         g_wait_logged = true;
     }
 }
 
 static void drop_serial(const char* why) {
     if (g_fd >= 0) { close(g_fd); g_fd = -1; }
-    fprintf(stderr, "[WARN] UART 關閉 (%s)，DP 偵測與燒錄繼續運作\n", why);
+    fprintf(stderr, "[WARN] UART 關閉 (%s)，等待重新連接...\n", why);
     g_next_serial_try_ms = now_ms() + SERIAL_RETRY_MS;
     g_wait_logged = false;
 }
@@ -249,138 +227,11 @@ static int run_cmd(const char* desc, const char* cmd, int timeout_sec = 15) {
 }
 
 // ══════════════════════════════════════════════════
-//  共用小工具
-// ══════════════════════════════════════════════════
-static bool read_line(const char* path, char* buf, size_t n) {
-    FILE* f = fopen(path, "r");
-    if (!f) return false;
-    bool ok = (fgets(buf, (int)n, f) != nullptr);
-    fclose(f);
-    if (!ok) return false;
-    buf[strcspn(buf, "\r\n")] = '\0';
-    return true;
-}
-
-static bool file_has(const char* path, const char* needle) {
-    FILE* f = fopen(path, "r");
-    if (!f) return false;
-    char line[128];
-    bool hit = false;
-    while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, needle)) { hit = true; break; }
-    }
-    fclose(f);
-    return hit;
-}
-
-// 把名稱附加到逗號分隔的清單
-static void append_name(char* buf, size_t n, const char* name) {
-    if (!buf || !n) return;
-    size_t len = strlen(buf);
-    if (len + 2 >= n) return;
-    if (len) { buf[len++] = ','; buf[len] = '\0'; }
-    std::snprintf(buf + len, n - len, "%s", name);
-}
-
-// ══════════════════════════════════════════════════
-//  路徑 A：sysfs 偵測
-// ══════════════════════════════════════════════════
-static bool has_valid_edid(const char* conn) {
-    char path[512];
-    std::snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", conn);
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-    uint8_t hdr[8];
-    size_t n = fread(hdr, 1, sizeof(hdr), f);
-    fclose(f);
-    if (n < sizeof(hdr)) return false;
-    static const uint8_t magic[8] =
-        { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
-    return memcmp(hdr, magic, sizeof(magic)) == 0;
-}
-
-static bool sysfs_has_dp_connector() {
-    DIR* d = opendir("/sys/class/drm");
-    if (!d) return false;
-    bool any = false;
-    struct dirent* e;
-    while ((e = readdir(d)) != nullptr) {
-        if (strncmp(e->d_name, "card", 4) != 0) continue;
-        if (!strstr(e->d_name, "-DP-"))         continue;
-        char path[512], val[64];
-        std::snprintf(path, sizeof(path), "/sys/class/drm/%s/status", e->d_name);
-        if (read_line(path, val, sizeof(val))) { any = true; break; }
-    }
-    closedir(d);
-    return any;
-}
-
-// ★ 改為計數：回傳符合條件的 connector 數量 ★
-static int sysfs_count_panels(char* names, size_t nlen) {
-    DIR* d = opendir("/sys/class/drm");
-    if (!d) return 0;
-
-    int count = 0;
-    struct dirent* e;
-    while ((e = readdir(d)) != nullptr) {
-        if (strncmp(e->d_name, "card", 4) != 0) continue;
-        if (!strstr(e->d_name, "-DP-"))         continue;
-
-        char path[512], val[64];
-
-        std::snprintf(path, sizeof(path), "/sys/class/drm/%s/status", e->d_name);
-        if (!read_line(path, val, sizeof(val))) continue;
-        if (strcmp(val, "connected") != 0)      continue;
-
-#if USE_EDID_CHECK
-        if (!has_valid_edid(e->d_name))         continue;
-#endif
-
-#if REQUIRE_MODE_MATCH
-        std::snprintf(path, sizeof(path), "/sys/class/drm/%s/modes", e->d_name);
-        if (!file_has(path, PANEL_MODE))        continue;
-#endif
-
-        append_name(names, nlen, e->d_name);
-        if (++count >= MAX_PANELS) break;
-    }
-    closedir(d);
-    return count;
-}
-
-static void dump_sysfs_connectors() {
-    DIR* d = opendir("/sys/class/drm");
-    if (!d) {
-        fprintf(stderr, "[DBG ] 無法開啟 /sys/class/drm: %s\n", strerror(errno));
-        return;
-    }
-    fprintf(stderr, "[DBG ] ---- /sys/class/drm ----\n");
-    struct dirent* e;
-    bool any = false;
-    while ((e = readdir(d)) != nullptr) {
-        if (strncmp(e->d_name, "card", 4) != 0) continue;
-        if (!strchr(e->d_name, '-'))            continue;
-        any = true;
-        char path[512], st[64] = "?";
-        std::snprintf(path, sizeof(path), "/sys/class/drm/%s/status", e->d_name);
-        read_line(path, st, sizeof(st));
-        std::snprintf(path, sizeof(path), "/sys/class/drm/%s/modes", e->d_name);
-        bool m = file_has(path, PANEL_MODE);
-        fprintf(stderr, "[DBG ]   %-22s status=%-12s edid=%d mode_match=%d\n",
-                e->d_name, st, (int)has_valid_edid(e->d_name), (int)m);
-    }
-    if (!any)
-        fprintf(stderr, "[DBG ]   (無任何 connector，可能 nvidia-drm.modeset=0)\n");
-    closedir(d);
-}
-
-// ══════════════════════════════════════════════════
-//  路徑 B：xrandr 偵測 (X server 層)
+//  xrandr 偵測 (X server 層)
 // ══════════════════════════════════════════════════
 static char    g_xenv[512]       = "";
 static bool    g_x_usable        = false;
 static int64_t g_x_last_probe_ms = -1000000;
-static bool    g_gdm_stopped     = false;
 
 static bool try_x_env(const char* disp, const char* xauth) {
     char cmd[768];
@@ -471,174 +322,9 @@ static bool probe_x_env() {
     return false;
 }
 
-// ★ 改為計數：回傳符合條件的 output 數量，-1 = xrandr 不可用 ★
-static int xrandr_count_panels(char* names, size_t nlen) {
-    if (!g_x_usable || !g_xenv[0]) return -1;
-
-    char cmd[768];
-    std::snprintf(cmd, sizeof(cmd),
-                  "timeout 3 env %s xrandr --query 2>/dev/null", g_xenv);
-
-    FILE* p = popen(cmd, "r");
-    if (!p) return -1;
-
-    char line[512];
-    char cur[64] = "";
-    bool in_target = false, mode_ok = false, saw_screen = false;
-    int  count = 0;
-
-    auto finalize = [&]() {
-        if (!in_target) return;
-#if REQUIRE_MODE_MATCH
-        if (!mode_ok) { in_target = false; return; }
-#endif
-        if (count < MAX_PANELS) {
-            append_name(names, nlen, cur);
-            count++;
-        }
-        in_target = false;
-    };
-
-    while (fgets(line, sizeof(line), p)) {
-        if (line[0] == ' ' || line[0] == '\t') {
-            if (in_target && strstr(line, PANEL_MODE)) mode_ok = true;
-            continue;
-        }
-        finalize();
-        if (strncmp(line, "Screen ", 7) == 0) { saw_screen = true; continue; }
-
-        char nm[64], st[64];
-        if (std::sscanf(line, "%63s %63s", nm, st) != 2) continue;
-        if (strncmp(nm, "DP", 2) != 0)    continue;
-        if (strcmp(st, "connected") != 0) continue;
-
-        std::snprintf(cur, sizeof(cur), "%s", nm);
-        in_target = true;
-        mode_ok   = false;
-    }
-    finalize();
-    pclose(p);
-
-    if (!saw_screen) {
-        g_x_usable = false;
-        fprintf(stderr, "[WARN] xrandr 連線失效，標記 X 不可用\n");
-        return -1;
-    }
-    return count;
-}
-
-static void dump_xrandr_connectors() {
-    if (!g_x_usable || !g_xenv[0]) {
-        fprintf(stderr, "[DBG ] X 不可用，略過 xrandr dump\n");
-        return;
-    }
-    char cmd[768];
-    std::snprintf(cmd, sizeof(cmd),
-                  "timeout 3 env %s xrandr --query 2>/dev/null", g_xenv);
-    FILE* p = popen(cmd, "r");
-    if (!p) return;
-    fprintf(stderr, "[DBG ] ---- xrandr ----\n");
-    char line[512];
-    while (fgets(line, sizeof(line), p)) {
-        if (line[0] == ' ' || line[0] == '\t') continue;
-        line[strcspn(line, "\r\n")] = '\0';
-        fprintf(stderr, "[DBG ]   %s\n", line);
-    }
-    pclose(p);
-}
-
 // ══════════════════════════════════════════════════
-//  統一偵測入口
-//  回傳：>=0 面板數量, -1 = 無可用來源(盲眼)
+//  面板初始化（供 UART CMD_RESET 調用）
 // ══════════════════════════════════════════════════
-static int panel_count(char* names, size_t nlen) {
-    if (names && nlen) names[0] = '\0';
-
-#if USE_XRANDR_DETECT
-    if (!g_gdm_stopped) {
-        if (!g_x_usable && now_ms() - g_x_last_probe_ms >= X_REPROBE_MS)
-            probe_x_env();
-
-        if (g_x_usable) {
-            int c = xrandr_count_panels(names, nlen);
-            if (c >= 0) return c;               // xrandr 正常，數字可信
-        }
-    }
-#endif
-    if (sysfs_has_dp_connector())
-        return sysfs_count_panels(names, nlen);
-
-    return -1;                                  // 盲眼
-}
-
-// ══════════════════════════════════════════════════
-//  uevent netlink
-// ══════════════════════════════════════════════════
-static int g_uevt = -1;
-
-static int open_uevent_socket() {
-    struct sockaddr_nl nls;
-    memset(&nls, 0, sizeof(nls));
-    nls.nl_family = AF_NETLINK;
-    nls.nl_pid    = getpid();
-    nls.nl_groups = 1;
-
-    int s = socket(PF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
-    if (s < 0) {
-        fprintf(stderr, "[WARN] netlink socket 失敗: %s (改用純輪詢)\n", strerror(errno));
-        return -1;
-    }
-    int rcvbuf = 1024 * 1024;
-    if (setsockopt(s, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) < 0)
-        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-
-    if (bind(s, (struct sockaddr*)&nls, sizeof(nls)) < 0) {
-        fprintf(stderr, "[WARN] netlink bind 失敗: %s (改用純輪詢)\n", strerror(errno));
-        close(s);
-        return -1;
-    }
-    fprintf(stderr, "[OK  ] uevent 監聽已啟動\n");
-    return s;
-}
-
-static bool read_drm_hotplug(int s) {
-    if (s < 0) return false;
-    char buf[8192];
-    bool hit = false;
-    while (true) {
-        ssize_t len = recv(s, buf, sizeof(buf) - 1, MSG_DONTWAIT);
-        if (len <= 0) {
-            if (len < 0 && errno == ENOBUFS) {
-                fprintf(stderr, "[WARN] uevent 緩衝溢出，強制複查面板\n");
-                hit = true;
-                continue;
-            }
-            break;
-        }
-        buf[len] = '\0';
-        bool is_drm = false, is_hotplug = false;
-        for (ssize_t i = 0; i < len; ) {
-            const char* line = buf + i;
-            if (strcmp(line, "SUBSYSTEM=drm") == 0) is_drm = true;
-            if (strcmp(line, "HOTPLUG=1")     == 0) is_hotplug = true;
-            i += (ssize_t)strlen(line) + 1;
-        }
-        if (is_drm && is_hotplug) hit = true;
-    }
-    return hit;
-}
-
-// ══════════════════════════════════════════════════
-//  面板初始化 / 邊緣偵測（多面板版）
-// ══════════════════════════════════════════════════
-static int     g_last_count    = 0;      // 上次確認的面板數
-static int64_t g_init_done_ms  = 0;
-static int     g_burn_count    = 0;
-static bool    g_burning       = false;  // ★ 燒錄進行中，擋掉一切重入
-
-static bool in_cooldown() {
-    return g_init_done_ms && (now_ms() - g_init_done_ms < SELF_EVENT_COOLDOWN_MS);
-}
 
 // 解析 I2C_Write 的 bitmask 離開碼
 static void report_burn_result(int rc) {
@@ -662,166 +348,19 @@ static void report_burn_result(int rc) {
     fprintf(stderr, "\n");
 }
 
-static int count_ft4222() {
-    FILE* p = popen("timeout 10 ./I2C_Write --list 2>/dev/null", "r");
-    if (!p) return -1;
-
-    char line[256];
-    int  n = 0;
-    bool saw_header = false;
-    while (fgets(line, sizeof(line), p)) {
-        if (strstr(line, "FT4222 / Panel")) { saw_header = true; continue; }
-        // 只算 "  [0] PANEL0  base=... OK" 這種行
-        if (strstr(line, "base=0x") && strstr(line, "OK")) n++;
-    }
-    pclose(p);
-    return saw_header ? n : -1;
-}
-
-static bool do_panel_init(const char* why, int panel_cnt) {
-    int ft = count_ft4222();
-
-    if (ft < 0) {
-        fprintf(stderr, "[WARN] 無法取得 FT4222 數量，仍嘗試燒錄\n");
-    } else {
-        fprintf(stderr, "[CHK ] FT4222 %d 顆 / 面板 %d 片\n", ft, panel_cnt);
-        if (panel_cnt > 0 && ft < panel_cnt)
-            fprintf(stderr, "[WARN] ★ FT4222 只有 %d 顆，少於面板 %d 片，"
-                            "將有面板不會被初始化 ★\n", ft, panel_cnt);
-        if (panel_cnt > 0 && ft > panel_cnt)
-            fprintf(stderr, "[WARN] FT4222 有 %d 顆但只認到 %d 片面板，"
-                            "空的那顆會 I2C NAK 並拖慢燒錄\n", ft, panel_cnt);
-    }
-
-    int rc = run_cmd(why, "./I2C_Write --all", I2C_WRITE_TIMEOUT_SEC);
+static bool do_panel_init(const char* why) {
+    int rc = run_cmd(why, "./I2C_Write", I2C_WRITE_TIMEOUT_SEC);
     report_burn_result(rc);
 
-    // FT 數不足時，即使 rc==0 也不算完全成功
-    if (rc == 0 && ft > 0 && panel_cnt > 0 && ft < panel_cnt)
-        return false;
+    // 若 I2C 初始化成功，接著補燒 Gamma，確保 reset 後面板 Gamma 正常
+    if (rc == 0) {
+        int grc = run_cmd("GAMMA_WRITE", "./Gamma_Write", 15);
+        if (grc != 0) {
+            fprintf(stderr, "[WARN] Gamma_Write 執行失敗 (code=%d)\n", grc);
+        }
+    }
+
     return rc == 0;
-}
-
-static void burn_now(const char* why, const char* names, int64_t t_event, int count) {
-    g_burn_count++;
-    g_burning = true;
-
-    fprintf(stderr, "[DP  ] #%d 偵測到 %d 片 %s 面板 [%s]，延遲 %lld ms → 立即燒錄全部 FT4222\n",
-            g_burn_count, count, PANEL_MODE,
-            (names && names[0]) ? names : "?",
-            (long long)(now_ms() - t_event));
-
-    if (PANEL_SETTLE_MS > 0) usleep(PANEL_SETTLE_MS * 1000);
-
-    int64_t t0 = now_ms();
-    do_panel_init(why, count);
-    fprintf(stderr, "[DP  ] 燒錄耗時 %lld ms\n", (long long)(now_ms() - t0));
-
-    // 排掉 I2C_Write 各片 PanelReset 造成的 hotplug 事件
-    read_drm_hotplug(g_uevt);
-    g_init_done_ms = now_ms();
-    g_burning      = false;
-
-    // g_last_count = count;
-}
-
-// 等待面板數量穩定。回傳最終數量，-1 = 盲眼
-static int wait_panel_stable(char* names, size_t nlen, int budget_ms) {
-    int64_t t0 = now_ms();
-    int     last = -2;
-    int64_t last_change = t0;
-    int     cur = 0;
-
-    while (now_ms() - t0 < budget_ms) {
-        cur = panel_count(names, nlen);
-        if (cur < 0) return -1;
-
-        if (cur != last) { last = cur; last_change = now_ms(); }
-
-        // 數量穩定夠久才採信；湊齊 EXPECT_PANELS 也要先穩定
-        if (now_ms() - last_change >= PANEL_STABLE_MS) return cur;
-
-        usleep(HOTPLUG_RETRY_MS * 1000);
-    }
-    return cur;
-}
-
-// 依數量變化決定動作
-static void apply_count(const char* why, const char* names,
-                        int cur, int64_t t_event) {
-    if (in_cooldown()) {
-        // 冷卻期只吸收事件，不更新基準；
-        // 冷卻結束後 poll 會再比一次，該補燒的仍會補燒
-        fprintf(stderr, "[DP  ] 冷卻期內偵測到 %d 片，暫不動作 (基準仍為 %d)\n",
-                cur, g_last_count);
-        return;
-    }
-
-    if (cur > g_last_count) {
-        burn_now(why, names, t_event, cur);
-    } else if (cur < g_last_count) {
-        fprintf(stderr, "[DP  ] 面板數量 %d → %d (移除)\n", g_last_count, cur);
-        g_last_count = cur;
-    }
-    // cur == g_last_count → 無變化，不動作
-}
-
-// 保險輪詢
-static void panel_evaluate(const char* why) {
-    if (g_burning) return;
-
-    char names[256] = "";
-    int64_t t0 = now_ms();
-    int cur = panel_count(names, sizeof(names));
-
-    if (cur < 0) return;                      // 盲眼，交給 hotplug 處理
-    apply_count(why, names, cur, t0);
-}
-
-// ★ 收到 hotplug 事件 → 有面板就燒，拔除不燒 ★
-static void on_hotplug_event() {
-    if (g_burning) return;                    // 燒錄中，事件直接丟棄
-
-    int64_t t_event = now_ms();
-
-    if (in_cooldown()) {                      // 擋 I2C_Write 自己造成的 reset 事件
-        fprintf(stderr, "[DP  ] 冷卻期內收到 hotplug (%lld ms)，忽略\n",
-                (long long)(now_ms() - g_init_done_ms));
-        return;
-    }
-
-    if (HOTPLUG_SETTLE_MS > 0) usleep(HOTPLUG_SETTLE_MS * 1000);
-
-    char names[256] = "";
-    int cur = wait_panel_stable(names, sizeof(names), HOTPLUG_CONFIRM_MS);
-
-    if (cur == 0) {
-        fprintf(stderr, "[DP  ] hotplug 後偵測到 0 片，判定為拔除，不燒錄\n");
-        g_last_count = 0;
-        return;
-    }
-
-    if (cur < 0) {                            // 盲眼：無法判斷插拔
-#if BLIND_BURN_ON_HOTPLUG
-        fprintf(stderr, "[DP  ] 盲眼模式：hotplug → 直接燒錄全部 FT4222\n");
-        burn_now("BLIND_HOTPLUG_I2C_INIT", "blind", t_event, 0);
-#else
-        fprintf(stderr, "[DP  ] 盲眼模式且未啟用盲燒，忽略\n");
-#endif
-        return;
-    }
-
-    fprintf(stderr, "[DP  ] hotplug 偵測到 %d 片，執行燒錄\n", cur);
-    burn_now("HOTPLUG_I2C_INIT", names, t_event, cur);
-}
-
-// ══════════════════════════════════════════════════
-static void pump_hotplug_once() {
-    if (g_uevt < 0) return;
-    if (read_drm_hotplug(g_uevt)) {
-        fprintf(stderr, "[DP  ] 收到 DRM hotplug 事件\n");
-        on_hotplug_event();
-    }
 }
 
 static bool reopen_serial_within(int ms) {
@@ -830,86 +369,212 @@ static bool reopen_serial_within(int ms) {
         g_next_serial_try_ms = 0;
         try_open_serial();
         if (g_fd >= 0) return true;
-        pump_hotplug_once();
         usleep(200 * 1000);
     }
     return false;
 }
 
-// ─── 確保 framebuffer 可用 ─────────────────────────
-static void ensure_fb_free() {
-    if (g_gdm_stopped) return;
-    fprintf(stderr, "[ACT ] First show: stopping gdm to free framebuffer...\n");
-    run_cmd("STOP_GDM", "systemctl stop gdm3 || systemctl stop display-manager || true", 5);
-    sleep(2);
-    g_gdm_stopped = true;
-    g_x_usable    = false;
-
-    if (sysfs_has_dp_connector())
-        fprintf(stderr, "[X   ] gdm 已停止，偵測來源切換為 sysfs\n");
-    else
-        fprintf(stderr, "[X   ] gdm 已停止且 sysfs 無 DP connector，"
-                        "偵測進入盲眼模式 (每次 hotplug 直接燒錄)\n");
-}
-
 // ─── 顯示流程 ──────────────────────────────────────
-static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
-    ensure_fb_free();
-    char cmd[384];
-#if USE_VT_GRAPHICS
-    std::snprintf(cmd, sizeof(cmd),
-        "./cdmc test.bin --also-bmp --color W "
-        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s --vt", (int)rVal, (int)gVal, (int)bVal, FB_DEV);
-#else
-    std::snprintf(cmd, sizeof(cmd),
-        "./cdmc test.bin --also-bmp --color W "
-        "--gray-r %d --gray-g %d --gray-b %d --fb --fbdev %s", (int)rVal, (int)gVal, (int)bVal, FB_DEV);
-#endif
-    int rc = run_cmd("RENDER+SHOW(RGB-merge)", cmd, 10);
-    if (rc != 0) fprintf(stderr, "[ERR ] render/show failed (code=%d)\n", rc);
-    return rc;
+static const char* find_rgb_tool_path() {
+    if (access(MAIN_PY_PATH, R_OK) == 0) {
+        return MAIN_PY_PATH;
+    }
+    fprintf(stderr, "[ERR ] main.py 唯一路徑不存在或無法讀取: %s\n", MAIN_PY_PATH);
+    return nullptr;
 }
 
-static int run_show_ori(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
-    ensure_fb_free();
-    char cmd[384];
-#if USE_VT_GRAPHICS
-    std::snprintf(cmd, sizeof(cmd),
-        "./cdmc test.bin --fb --ori -r %d -g %d -b %d --fbdev %s --vt",
-        (int)rVal, (int)gVal, (int)bVal, FB_DEV);
-#else
-    std::snprintf(cmd, sizeof(cmd),
-        "./cdmc test.bin --fb --ori -r %d -g %d -b %d --fbdev %s",
-        (int)rVal, (int)gVal, (int)bVal, FB_DEV);
-#endif
-    int rc = run_cmd("RENDER+SHOW(ORI)", cmd, 10);
-    if (rc != 0) fprintf(stderr, "[ERR ] ori render/show failed (code=%d)\n", rc);
-    return rc;
+static bool send_rgb_socket(uint8_t r, uint8_t g, uint8_t b) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return false;
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 200000; // 200ms
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+
+    struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons(18888);
+    if (inet_pton(AF_INET, "127.0.0.1", &serv_addr.sin_addr) <= 0) {
+        close(sock);
+        return false;
+    }
+
+    if (connect(sock, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+        close(sock);
+        return false;
+    }
+
+    char buf[64];
+    int len = std::snprintf(buf, sizeof(buf), "%d %d %d\n", (int)r, (int)g, (int)b);
+    if (send(sock, buf, len, 0) < 0) {
+        close(sock);
+        return false;
+    }
+
+    char reply[64] = {0};
+    int rlen = recv(sock, reply, sizeof(reply) - 1, 0);
+    close(sock);
+
+    if (rlen > 0 && strstr(reply, "OK")) {
+        return true;
+    }
+    return false;
+}
+
+static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
+    fprintf(stderr, "[RGB ] Request pure color: R=%d G=%d B=%d\n",
+            (int)rVal, (int)gVal, (int)bVal);
+
+    // 1. 嘗試透過 socket 發送給已在運行的 main.py
+    if (send_rgb_socket(rVal, gVal, bVal)) {
+        fprintf(stderr, "[RGB ] Updated color via socket IPC successfully.\n");
+        return 0;
+    }
+
+    // 2. 若 socket 連線失敗，代表 main.py 尚未啟動，尋找路徑並啟動
+    const char* py_path = find_rgb_tool_path();
+    if (!py_path) {
+        fprintf(stderr, "[ERR ] Cannot find main.py for RGB tool!\n");
+        return -1;
+    }
+
+    if (!g_x_usable || !g_xenv[0]) {
+        probe_x_env();
+    }
+
+    char launch_cmd[1024];
+    std::snprintf(launch_cmd, sizeof(launch_cmd),
+        "nohup env %s python3 \"%s\" %d %d %d >/dev/null 2>&1 &",
+        (g_xenv[0] ? g_xenv : "DISPLAY=:0"),
+        py_path, (int)rVal, (int)gVal, (int)bVal);
+
+    fprintf(stderr, "[RGB ] Launching RGB tool: %s\n", launch_cmd);
+    system(launch_cmd);
+
+    // 3. 等待 main.py 啟動就緒並透過 socket 確認
+    bool ok = false;
+    for (int i = 0; i < 15; i++) {
+        usleep(100 * 1000); // 100ms
+        if (send_rgb_socket(rVal, gVal, bVal)) {
+            ok = true;
+            break;
+        }
+    }
+
+    if (ok) {
+        fprintf(stderr, "[RGB ] RGB tool started and synchronized.\n");
+    } else {
+        fprintf(stderr, "[WARN] RGB tool launched in background, continuing.\n");
+    }
+
+    return 0;
+}
+
+static bool send_bmp_socket(const char* target) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return false;
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 300000; // 300ms timeout
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+
+    struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons(18888);
+    if (inet_pton(AF_INET, "127.0.0.1", &serv_addr.sin_addr) <= 0) {
+        close(sock);
+        return false;
+    }
+
+    if (connect(sock, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+        close(sock);
+        return false;
+    }
+
+    char buf[512];
+    int len = std::snprintf(buf, sizeof(buf), "BMP %s\n", target);
+    if (send(sock, buf, len, 0) < 0) {
+        close(sock);
+        return false;
+    }
+
+    char reply[64] = {0};
+    int rlen = recv(sock, reply, sizeof(reply) - 1, 0);
+    close(sock);
+
+    if (rlen > 0 && strstr(reply, "OK")) {
+        return true;
+    }
+    return false;
 }
 
 static int run_show_bmp(uint8_t idx) {
-    if (idx < 1 || idx > BMP_MAX) {
-        fprintf(stderr, "[ERR ] invalid bmp index %d (allow 1~%d)\n", (int)idx, BMP_MAX);
+    fprintf(stderr, "[BMP ] Request show BMP index=%d\n", (int)idx);
+
+    // 測試圖片只有 1-4.bmp 其餘報錯
+    if (idx < BMP_MIN || idx > BMP_MAX) {
+        fprintf(stderr, "[ERR ] 測試圖片只有 1-4.bmp，其餘報錯！(無效 index=%d)\n", (int)idx);
         return -1;
     }
-    char path[256];
-    std::snprintf(path, sizeof(path), "%s/%d.bmp", BMP_DIR, (int)idx);
-    if (access(path, R_OK) != 0) {
-        fprintf(stderr, "[ERR ] cannot read %s: %s\n", path, strerror(errno));
+
+    // 1. 測試圖片唯一路徑: /home/auo/Desktop/CDMC/one_SPI/test
+    char target[256];
+    std::snprintf(target, sizeof(target), "%s/%d.bmp", BMP_DIR, (int)idx);
+
+    if (access(target, R_OK) != 0) {
+        fprintf(stderr, "[ERR ] 無法讀取 BMP 檔案: %s (測試圖片唯一路徑: %s)\n", target, BMP_DIR);
         return -1;
     }
-    ensure_fb_free();
-    char cmd[384];
-#if USE_VT_GRAPHICS
-    std::snprintf(cmd, sizeof(cmd),
-        "./cdmc --show \"%s\" --fb --fbdev %s --vt --fit", path, FB_DEV);
-#else
-    std::snprintf(cmd, sizeof(cmd),
-        "./cdmc --show \"%s\" --fb --fbdev %s --fit", path, FB_DEV);
-#endif
-    int rc = run_cmd("SHOW_BMP", cmd, 10);
-    if (rc != 0) fprintf(stderr, "[ERR ] show bmp failed (code=%d)\n", rc);
-    return rc;
+
+    // 2. 嘗試透過 socket 發送給已在運行的 main.py
+    if (send_bmp_socket(target)) {
+        fprintf(stderr, "[BMP ] Updated BMP via socket IPC successfully (target: %s).\n", target);
+        return 0;
+    }
+
+    // 3. 若 socket 連線失敗，代表 main.py 尚未啟動，尋找路徑並啟動
+    const char* py_path = find_rgb_tool_path();
+    if (!py_path) {
+        fprintf(stderr, "[ERR ] Cannot find main.py for RGB/BMP tool!\n");
+        return -1;
+    }
+
+    if (!g_x_usable || !g_xenv[0]) {
+        probe_x_env();
+    }
+
+    char launch_cmd[1024];
+    std::snprintf(launch_cmd, sizeof(launch_cmd),
+        "nohup env %s python3 \"%s\" --bmp \"%s\" >/dev/null 2>&1 &",
+        (g_xenv[0] ? g_xenv : "DISPLAY=:0"),
+        py_path, target);
+
+    fprintf(stderr, "[BMP ] Launching main.py: %s\n", launch_cmd);
+    system(launch_cmd);
+
+    // 4. 等待 main.py 啟動就緒並透過 socket 確認
+    bool ok = false;
+    for (int i = 0; i < 15; i++) {
+        usleep(100 * 1000); // 100ms
+        if (send_bmp_socket(target)) {
+            ok = true;
+            break;
+        }
+    }
+
+    if (ok) {
+        fprintf(stderr, "[BMP ] RGB/BMP tool started and displayed BMP successfully.\n");
+    } else {
+        fprintf(stderr, "[WARN] RGB/BMP tool launched in background, continuing.\n");
+    }
+
+    return 0;
 }
 
 // ─── 主迴圈 ──────────────────────────────────────
@@ -920,8 +585,7 @@ int main() {
     }
 
     fprintf(stderr, "===== CDMC Control Daemon =====\n");
-    fprintf(stderr, "[CFG ] 目標模式 %s，預期面板數 %d，燒錄逾時 %d 秒\n",
-            PANEL_MODE, EXPECT_PANELS, I2C_WRITE_TIMEOUT_SEC);
+    fprintf(stderr, "[CFG ] 燒錄逾時 %d 秒\n", I2C_WRITE_TIMEOUT_SEC);
 
     if (chdir(WORK_DIR) != 0) {
         fprintf(stderr, "[ERR] cd %s: %s\n", WORK_DIR, strerror(errno));
@@ -929,43 +593,8 @@ int main() {
     }
 
     try_open_serial();
-    g_uevt = open_uevent_socket();
 
-#if USE_XRANDR_DETECT
     probe_x_env();
-#endif
-
-#if PANEL_DEBUG_DUMP
-    dump_xrandr_connectors();
-    dump_sysfs_connectors();
-#endif
-
-    // 啟動時等待面板出現，並等數量穩定後一次燒完
-    {
-        char names[256] = "";
-        int64_t t0 = now_ms();
-        int cur = 0;
-
-        for (int i = 0; i < PANEL_WAIT_SEC * 10; i++) {
-            cur = panel_count(names, sizeof(names));
-            if (cur > 0) break;
-            usleep(100 * 1000);
-        }
-
-        if (cur > 0) {
-            if (cur < EXPECT_PANELS) {
-                fprintf(stderr, "[DP  ] 目前 %d 片，等待其餘面板出現...\n", cur);
-                cur = wait_panel_stable(names, sizeof(names), STARTUP_STABLE_MS);
-            }
-            if (cur > 0)
-                burn_now("STARTUP_I2C_INIT", names, t0, cur);
-        } else if (cur == 0) {
-            fprintf(stderr, "[WARN] %d 秒內未偵測到 %s 面板，等待熱插拔\n",
-                    PANEL_WAIT_SEC, PANEL_MODE);
-        } else {
-            fprintf(stderr, "[WARN] 無可用偵測來源 (盲眼模式)，等待 hotplug\n");
-        }
-    }
 
     // 啟動時先讀一次 SPI Flash
     {
@@ -976,77 +605,46 @@ int main() {
             fprintf(stderr, "[OK  ] 啟動讀取 SPI_Read 完成\n");
     }
 
-    read_drm_hotplug(g_uevt);
     fprintf(stderr, "[OK] Listening...%s\n",
-            g_fd < 0 ? " (UART 尚未就緒，僅 DP 燒錄功能)" : "");
+            g_fd < 0 ? " (等待 UART 裝置連接...)" : "");
 
-    uint8_t R_val = 0, G_val = 0, B_val = 0;
+    // uint8_t R_val = 0, G_val = 0, B_val = 0;
     uint8_t R_ori = 0, G_ori = 0, B_ori = 0;
 
     while (true) {
         try_open_serial();
 
-        struct pollfd pfd[2];
-        int idx_ser = -1, idx_uev = -1, nfds = 0;
-
-        if (g_fd >= 0) {
-            pfd[nfds].fd = g_fd;   pfd[nfds].events = POLLIN;
-            pfd[nfds].revents = 0; idx_ser = nfds++;
-        }
-        if (g_uevt >= 0) {
-            pfd[nfds].fd = g_uevt; pfd[nfds].events = POLLIN;
-            pfd[nfds].revents = 0; idx_uev = nfds++;
-        }
-
-        int pr;
-        if (nfds == 0) {
+        if (g_fd < 0) {
             usleep(POLL_TIMEOUT_MS * 1000);
-            pr = 0;
-        } else {
-            pr = poll(pfd, nfds, POLL_TIMEOUT_MS);
+            continue;
         }
+
+        struct pollfd pfd;
+        pfd.fd      = g_fd;
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+
+        int pr = poll(&pfd, 1, POLL_TIMEOUT_MS);
 
         if (pr < 0) {
             if (errno == EINTR) continue;
             fprintf(stderr, "[ERR] poll: %s\n", strerror(errno));
-            if (idx_ser >= 0) drop_serial("poll error");
+            drop_serial("poll error");
             continue;
         }
 
         if (pr == 0) {
-            // panel_evaluate("POLL_I2C_INIT");
             continue;
         }
 
-        // ── DRM hotplug 事件（優先處理）──
-        if (idx_uev >= 0 && (pfd[idx_uev].revents & POLLIN)) {
-            if (read_drm_hotplug(g_uevt)) {
-                fprintf(stderr, "[DP  ] 收到 DRM hotplug 事件\n");
-                on_hotplug_event();
-            }
-            continue;
-        }
-
-        if (idx_uev >= 0 &&
-            (pfd[idx_uev].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-            fprintf(stderr, "[WARN] uevent socket 異常 (revents=0x%X)，重新開啟\n",
-                    pfd[idx_uev].revents);
-            close(g_uevt);
-            g_uevt = open_uevent_socket();
-            panel_evaluate("RECOVER_I2C_INIT");
-            continue;
-        }
-
-        if (idx_ser < 0) continue;
-
-        if (pfd[idx_ser].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
             char msg[64];
-            std::snprintf(msg, sizeof(msg), "revents=0x%X", pfd[idx_ser].revents);
+            std::snprintf(msg, sizeof(msg), "revents=0x%X", pfd.revents);
             drop_serial(msg);
             continue;
         }
 
-        if (!(pfd[idx_ser].revents & POLLIN)) continue;
+        if (!(pfd.revents & POLLIN)) continue;
 
         uint8_t frame[2];
         if (!read_full(g_fd, frame, 2)) {
@@ -1060,37 +658,16 @@ int main() {
 
         switch (cmd) {
         case CMD_RESET:
+        {
             fprintf(stderr, "[ACT ] Reset\n");
             tcflush(g_fd, TCIOFLUSH);
-            #if RESET_DOES_REBOOT
-                delay_before_ack();
-                send_ack(g_fd, frame);
-                if (g_fd >= 0) { close(g_fd); g_fd = -1; }
-                sleep(1);
-                sync();
-                reboot(RB_AUTOBOOT);
-                return 0;
-            #else
-            {
-                g_burning = true;
 
-                char names0[256] = "";
-                int c0 = panel_count(names0, sizeof(names0));   // ← 先量一次
+            bool ok = do_panel_init("RESET_I2C_INIT");
 
-                bool ok = do_panel_init("RESET_I2C_INIT", c0 > 0 ? c0 : 0);
-                read_drm_hotplug(g_uevt);
-                g_init_done_ms = now_ms();
-                g_burning = false;
-
-                char names[256] = "";
-                int c = panel_count(names, sizeof(names));
-                g_last_count = (c > 0) ? c : 0;
-
-                delay_before_ack();
-                send_result(g_fd, frame, ok);
-            }
-            #endif
+            delay_before_ack();
+            send_result(g_fd, frame, ok);
             break;
+        }
 
         case CMD_UART_RECV:
             fprintf(stderr, "[ACT ] Closing UART, running ./uart ...\n");
@@ -1116,14 +693,7 @@ int main() {
             break;
         }
 
-        // case CMD_FLASH2BMP:
-        // {
-        //     int rc = run_cmd("FLASH2BMP", "./cdmc test.bin ./bmp", 30);
-        //     delay_before_ack();
-        //     send_result(g_fd, frame, rc == 0);
-        //     break;
-        // }
-
+        /* 0x04 / 0x05 / 0x06 先註解
         case CMD_SET_R:
             R_val = val;
             fprintf(stderr, "[ACT ] Set R_val=%d (不顯示)\n", (int)R_val);
@@ -1149,7 +719,9 @@ int main() {
             R_val = G_val = B_val = 0;
             break;
         }
+        */
 
+        // 0x07 / 0x08 / 0x09: 暫存 R、G 值，收到 B 值後透過 Socket IPC（端口 18888）或啟動 main.py 顯示純色
         case CMD_SET_R_ORI:
             R_ori = val;
             fprintf(stderr, "[ACT ] Set R_ori=%d (不顯示)\n", (int)R_ori);
@@ -1167,9 +739,9 @@ int main() {
         case CMD_SHOW_ORI:
         {
             B_ori = val;
-            fprintf(stderr, "[ACT ] Show ORI  R=%d  G=%d  B=%d\n",
+            fprintf(stderr, "[ACT ] Show Pure Color  R=%d  G=%d  B=%d\n",
                     (int)R_ori, (int)G_ori, (int)B_ori);
-            int rc = run_show_ori(R_ori, G_ori, B_ori);
+            int rc = run_show_rgb(R_ori, G_ori, B_ori);
             delay_before_ack();
             send_result(g_fd, frame, rc == 0);
             R_ori = G_ori = B_ori = 0;
@@ -1189,8 +761,7 @@ int main() {
         {
             delay_before_ack();
             send_ack(g_fd, frame);
-            if (g_fd   >= 0) close(g_fd);
-            if (g_uevt >= 0) close(g_uevt);
+            if (g_fd >= 0) close(g_fd);
 
             int rc = system("systemctl start --no-block cdmc-recv.service");
             if (rc != 0)

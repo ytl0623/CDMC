@@ -31,3 +31,4 @@ TestResults.xml
 *.bmp
 *.bin
 !test.bin
+*.pyc

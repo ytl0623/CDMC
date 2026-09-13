@@ -6,7 +6,8 @@
 
 [Unit]
 Description=CDMC Daemon
-After=multi-user.target
+After=multi-user.target init.service
+Wants=init.service
 Conflicts=cdmc-recv.service
 
 [Service]

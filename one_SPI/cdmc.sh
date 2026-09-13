@@ -36,6 +36,10 @@ SERVICE_NAME="cdmc.service"
 I2C_SRC="I2C_Write.c"
 I2C_BIN="I2C_Write"
 
+# Gamma
+GAMMA_SRC="Gamma_Write.c"
+GAMMA_BIN="Gamma_Write"
+
 # root
 if [ "$(id -u)" -ne 0 ]; then
     echo "[ERR] 請用 sudo 執行：sudo ./cdmc.sh"
@@ -91,6 +95,13 @@ echo "[5] Building ${I2C_BIN} ..."
 gcc -O2 -Wall -o "${I2C_BIN}" "${I2C_SRC}" \
     -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
 echo "      OK -> ${PROJ_DIR}/${I2C_BIN}"
+
+# Gamma
+echo
+echo "[5-1] Building ${GAMMA_BIN} ..."
+gcc -O2 -Wall -o "${GAMMA_BIN}" "${GAMMA_SRC}" \
+    -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
+echo "      OK -> ${PROJ_DIR}/${GAMMA_BIN}"
 
 # Service
 echo
