@@ -759,18 +759,18 @@ int main() {
 
     probe_x_env();
 
-    // 啟動時先讀一次 SPI Flash
-    {
-        const char* panel_arg = get_panel_arg();
-        char spi_read_cmd[256];
-        std::snprintf(spi_read_cmd, sizeof(spi_read_cmd), "./SPI_Read %s", panel_arg);
+    // // 啟動時先讀一次 SPI Flash
+    // {
+    //     const char* panel_arg = get_panel_arg();
+    //     char spi_read_cmd[256];
+    //     std::snprintf(spi_read_cmd, sizeof(spi_read_cmd), "./SPI_Read %s", panel_arg);
 
-        int rc = run_cmd("STARTUP_SPI_READ", spi_read_cmd, 10);
-        if (rc != 0)
-            fprintf(stderr, "[WARN] 啟動讀取 SPI_Read 失敗 (code=%d)，繼續啟動\n", rc);
-        else
-            fprintf(stderr, "[OK  ] 啟動讀取 SPI_Read 完成\n");
-    }
+    //     int rc = run_cmd("STARTUP_SPI_READ", spi_read_cmd, 10);
+    //     if (rc != 0)
+    //         fprintf(stderr, "[WARN] 啟動讀取 SPI_Read 失敗 (code=%d)，繼續啟動\n", rc);
+    //     else
+    //         fprintf(stderr, "[OK  ] 啟動讀取 SPI_Read 完成\n");
+    // }
 
     fprintf(stderr, "[OK] Listening...%s\n",
             g_fd < 0 ? " (等待 UART 裝置連接...)" : "");
@@ -888,7 +888,7 @@ int main() {
             char spi_write_cmd[256];
             std::snprintf(spi_write_cmd, sizeof(spi_write_cmd), "./SPI_Write %s test.bin", panel_arg);
 
-            int rc = run_cmd("SPI_WRITE", spi_write_cmd, 30);
+            int rc = run_cmd("SPI_WRITE", spi_write_cmd, 90);
             delay_before_ack();
             send_result(g_fd, frame, rc == 0);
             break;
