@@ -1,4 +1,3 @@
-// OK
 // cdmc_daemon.cpp
 // g++ -O2 -Wall -std=c++11 cdmc_daemon.cpp -o cdmc_daemon
 // sudo ./cdmc_daemon
@@ -22,7 +21,8 @@
 #include <sys/time.h>
 
 static const char*   PORT         = "/dev/ttyUSB0";
-static const speed_t BAUD         = B3000000;
+static const speed_t DEFAULT_BAUD = B57600;
+static const speed_t HIGH_BAUD    = B3000000;
 static const char*   WORK_DIR     = "/home/auo/Desktop/CDMC/one_SPI";
 static const char*   MAIN_PY_PATH = "/home/auo/Desktop/CDMC/one_SPI/main.py";
 static const char*   BMP_DIR      = "/home/auo/Desktop/CDMC/one_SPI/test";
@@ -37,22 +37,16 @@ static const int     UART_REOPEN_WAIT_MS = 15000;
 
 #define MAX_PANELS 8
 
-static const uint8_t CMD_RESET        = 0x00;
-static const uint8_t CMD_UART_RECV    = 0x01;
-static const uint8_t CMD_SPI_WRITE    = 0x02;
+static const uint8_t CMD_RESET          = 0x00;
+static const uint8_t CMD_UART_RECV      = 0x01;
+static const uint8_t CMD_SPI_WRITE      = 0x02;
+static const uint8_t CMD_DEMURA         = 0x04; // 01:on / 00:off
+static const uint8_t CMD_SHOW_COLOR_RGB = 0x46; // 接收 0x46 R_val, G_val, B_val (ACK B_val)
 
-// 0x04 / 0x05 / 0x06 先註解
-// static const uint8_t CMD_SET_R        = 0x04;
-// static const uint8_t CMD_SET_G        = 0x05;
-// static const uint8_t CMD_SHOW_RGB     = 0x06;
+static const uint8_t CMD_SHOW_BMP       = 0x0A;
+static const uint8_t CMD_ENTER_UPDATE   = 0x0B;
 
-// 0x07 / 0x08 / 0x09: 暫存 R、G 值，收到 B 值後透過 Socket IPC（端口 18888）或啟動 main.py 顯示純色
-static const uint8_t CMD_SET_R_ORI    = 0x07;
-static const uint8_t CMD_SET_G_ORI    = 0x08;
-static const uint8_t CMD_SHOW_ORI     = 0x09;
-
-static const uint8_t CMD_SHOW_BMP     = 0x0A;
-static const uint8_t CMD_ENTER_UPDATE = 0x0B;
+static bool g_demura_enabled = false;
 
 // ─── 單調時鐘 ─────────────────────────────────────
 static int64_t now_ms() {
@@ -66,7 +60,7 @@ static void delay_before_ack() {
 }
 
 // ─── 開 UART ────────────────────────────────────
-static int open_serial() {
+static int open_serial(speed_t baud = DEFAULT_BAUD) {
     int fd = open(PORT, O_RDWR | O_NOCTTY);
     if (fd < 0) {
         static int last_errno = 0;
@@ -80,8 +74,8 @@ static int open_serial() {
     memset(&tty, 0, sizeof(tty));
     if (tcgetattr(fd, &tty) != 0) { close(fd); return -1; }
 
-    cfsetispeed(&tty, BAUD);
-    cfsetospeed(&tty, BAUD);
+    cfsetispeed(&tty, baud);
+    cfsetospeed(&tty, baud);
     tty.c_cflag &= ~PARENB;
     tty.c_cflag &= ~CSTOPB;
     tty.c_cflag &= ~CSIZE;
@@ -108,6 +102,36 @@ static int open_serial() {
     return fd;
 }
 
+// ─── 動態切換 UART Baudrate ───────────────────────
+static bool set_serial_baud(int fd, speed_t baud) {
+    if (fd < 0) return false;
+    struct termios tty;
+    memset(&tty, 0, sizeof(tty));
+    if (tcgetattr(fd, &tty) != 0) {
+        fprintf(stderr, "[ERR ] tcgetattr failed: %s\n", strerror(errno));
+        return false;
+    }
+
+    cfsetispeed(&tty, baud);
+    cfsetospeed(&tty, baud);
+
+    tcflush(fd, TCIOFLUSH);
+    if (tcsetattr(fd, TCSANOW, &tty) != 0) {
+        fprintf(stderr, "[ERR ] tcsetattr failed: %s\n", strerror(errno));
+        return false;
+    }
+    tcflush(fd, TCIOFLUSH);
+
+    // 清空暫存中的殘留資料
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    uint8_t drain[256];
+    while (read(fd, drain, sizeof(drain)) > 0) {}
+    fcntl(fd, F_SETFL, 0);
+    tcflush(fd, TCIOFLUSH);
+
+    return true;
+}
+
 // ══════════════════════════════════════════════════
 //  UART 狀態（非阻塞管理）
 // ══════════════════════════════════════════════════
@@ -120,11 +144,11 @@ static void try_open_serial() {
     if (now_ms() < g_next_serial_try_ms) return;
     g_next_serial_try_ms = now_ms() + SERIAL_RETRY_MS;
 
-    int fd = open_serial();
+    int fd = open_serial(DEFAULT_BAUD);
     if (fd >= 0) {
         g_fd = fd;
         g_wait_logged = false;
-        fprintf(stderr, "[OK  ] %s 已開啟\n", PORT);
+        fprintf(stderr, "[OK  ] %s 已開啟 (Baudrate: 57600)\n", PORT);
     } else if (!g_wait_logged) {
         fprintf(stderr, "[WAIT] 等待 %s 出現...\n", PORT);
         g_wait_logged = true;
@@ -348,13 +372,43 @@ static void report_burn_result(int rc) {
     fprintf(stderr, "\n");
 }
 
+// ══════════════════════════════════════════════════
+//  面板數量動態偵測 (目前單片 USB 1，亦相容雙片)
+// ══════════════════════════════════════════════════
+static const char* get_panel_arg() {
+    // 檢查 USB 埠位 1-2.1 (panel 0 / LEFT) 與 1-2.3 (panel 1 / RIGHT)
+    bool p0 = (access("/sys/bus/usb/devices/1-2.1", F_OK) == 0);
+    bool p1 = (access("/sys/bus/usb/devices/1-2.3", F_OK) == 0);
+
+    if (p0 && p1) {
+        fprintf(stderr, "[PANEL] 偵測到雙面板 (1-2.1 & 1-2.3 連接) -> 使用 --all\n");
+        return "--all";
+    } else if (p0 && !p1) {
+        fprintf(stderr, "[PANEL] 偵測到單面板 (1-2.1 連接) -> 使用 --panel 0\n");
+        return "--panel 0";
+    } else if (!p0 && p1) {
+        fprintf(stderr, "[PANEL] 偵測到單面板 (1-2.3 連接) -> 使用 --panel 1\n");
+        return "--panel 1";
+    } else {
+        // 預設為目前單片 panel 0 (USB 1)
+        fprintf(stderr, "[PANEL] 未由 sysfs 偵測到面板，預設使用 --panel 0 (USB 1)\n");
+        return "--panel 0";
+    }
+}
+
 static bool do_panel_init(const char* why) {
-    int rc = run_cmd(why, "./I2C_Write", I2C_WRITE_TIMEOUT_SEC);
+    const char* panel_arg = get_panel_arg();
+    char i2c_cmd[256];
+    std::snprintf(i2c_cmd, sizeof(i2c_cmd), "./I2C_Write %s", panel_arg);
+
+    int rc = run_cmd(why, i2c_cmd, I2C_WRITE_TIMEOUT_SEC);
     report_burn_result(rc);
 
     // 若 I2C 初始化成功，接著補燒 Gamma，確保 reset 後面板 Gamma 正常
     if (rc == 0) {
-        int grc = run_cmd("GAMMA_WRITE", "./Gamma_Write", 15);
+        char gamma_cmd[256];
+        std::snprintf(gamma_cmd, sizeof(gamma_cmd), "./Gamma_Write %s", panel_arg);
+        int grc = run_cmd("GAMMA_WRITE", gamma_cmd, 15);
         if (grc != 0) {
             fprintf(stderr, "[WARN] Gamma_Write 執行失敗 (code=%d)\n", grc);
         }
@@ -577,6 +631,115 @@ static int run_show_bmp(uint8_t idx) {
     return 0;
 }
 
+// ─── 高速接收 BIN 資料 (3,000,000 bps) ─────────────
+static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
+    static const long FILE_BYTES  = 4621932L;
+    static const long TOTAL_BYTES = FILE_BYTES + 4; // 含 4-byte CheckSum
+    static const int  BUF_SIZE    = 8192;
+
+    uint8_t* raw_buf = (uint8_t*)malloc(TOTAL_BYTES);
+    if (!raw_buf) {
+        fprintf(stderr, "[ERR ] 記憶體配置失敗 (receive_bin_data)\n");
+        return false;
+    }
+
+    long    total_rx = 0;
+    int64_t t_start  = now_ms();
+
+    fprintf(stderr, "[BIN ] 開始接收 BIN 資料: 預期 %ld bytes @ 3000000 bps ...\n", TOTAL_BYTES);
+
+    while (total_rx < TOTAL_BYTES) {
+        struct pollfd pfd;
+        pfd.fd      = fd;
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+
+        int pr = poll(&pfd, 1, 3000); // 3 秒無資料逾時
+        if (pr <= 0) {
+            fprintf(stderr, "\n[ERR ] 接收 BIN 超時 (已接收 %ld/%ld bytes)\n", total_rx, TOTAL_BYTES);
+            free(raw_buf);
+            return false;
+        }
+
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            fprintf(stderr, "\n[ERR ] UART 狀態異常 (revents=0x%X)\n", pfd.revents);
+            free(raw_buf);
+            return false;
+        }
+
+        long need = TOTAL_BYTES - total_rx;
+        int  ask  = (need < BUF_SIZE) ? (int)need : BUF_SIZE;
+        int  n    = read(fd, raw_buf + total_rx, ask);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "\n[ERR ] read 錯誤: %s\n", strerror(errno));
+            free(raw_buf);
+            return false;
+        }
+        if (n == 0) {
+            usleep(1000);
+            continue;
+        }
+
+        total_rx += n;
+
+        if (total_rx % (1024 * 512) == 0 || total_rx == TOTAL_BYTES) {
+            double elapsed_s = (now_ms() - t_start) / 1000.0;
+            double pct       = (double)total_rx / TOTAL_BYTES * 100.0;
+            double speed_kb  = (total_rx / 1024.0) / (elapsed_s > 0.001 ? elapsed_s : 0.001);
+            fprintf(stderr, "\r[BIN ] 進度: %5.1f%% | 已收: %7ld/%ld bytes | 速度: %.1f KB/s   ",
+                    pct, total_rx, TOTAL_BYTES, speed_kb);
+        }
+    }
+    fprintf(stderr, "\n");
+
+    // 計算 CheckSum (累加)
+    uint32_t calc_checksum = 0;
+    for (long i = 0; i < FILE_BYTES; i++) {
+        calc_checksum += raw_buf[i];
+    }
+
+    // 解析接收到的 CheckSum（末尾 4 bytes 小端序）
+    uint32_t recv_checksum =
+          (uint32_t)raw_buf[FILE_BYTES + 0]
+        | ((uint32_t)raw_buf[FILE_BYTES + 1] << 8)
+        | ((uint32_t)raw_buf[FILE_BYTES + 2] << 16)
+        | ((uint32_t)raw_buf[FILE_BYTES + 3] << 24);
+
+    bool ok = (calc_checksum == recv_checksum);
+    double total_sec = (now_ms() - t_start) / 1000.0;
+    fprintf(stderr, "[BIN ] CheckSum 計算=0x%08X 接收=0x%08X  %s  (耗時 %.2f 秒, %.2f KB/s)\n",
+            calc_checksum, recv_checksum, ok ? "OK" : "MISMATCH",
+            total_sec, (FILE_BYTES / 1024.0) / (total_sec > 0.001 ? total_sec : 0.001));
+
+    if (ok) {
+        FILE* fout = fopen(out_path, "wb");
+        if (!fout) {
+            fprintf(stderr, "[ERR ] 無法建立檔案 %s: %s\n", out_path, strerror(errno));
+            ok = false;
+        } else {
+            size_t written = fwrite(raw_buf, 1, FILE_BYTES, fout);
+            fclose(fout);
+            if ((long)written != FILE_BYTES) {
+                fprintf(stderr, "[ERR ] 寫入檔案長度不符: %zu / %ld\n", written, FILE_BYTES);
+                ok = false;
+            } else {
+                fprintf(stderr, "[OK  ] BIN 已成功儲存至 %s (%ld bytes)\n", out_path, FILE_BYTES);
+            }
+        }
+    }
+
+    free(raw_buf);
+    return ok;
+}
+
+// ─── 顯示指定顏色（無論 Demura 開關，皆透過 main.py 顯示純色）───────
+static int show_color(uint8_t rVal, uint8_t gVal, uint8_t bVal, bool demura_on) {
+    fprintf(stderr, "[ACT ] Show Pure Color via main.py: R=%d G=%d B=%d (Demura=%s)\n",
+            (int)rVal, (int)gVal, (int)bVal, demura_on ? "ON" : "OFF");
+    return run_show_rgb(rVal, gVal, bVal);
+}
+
 // ─── 主迴圈 ──────────────────────────────────────
 int main() {
     if (geteuid() != 0) {
@@ -585,7 +748,7 @@ int main() {
     }
 
     fprintf(stderr, "===== CDMC Control Daemon =====\n");
-    fprintf(stderr, "[CFG ] 燒錄逾時 %d 秒\n", I2C_WRITE_TIMEOUT_SEC);
+    fprintf(stderr, "[CFG ] 預設波特率 57600，燒錄逾時 %d 秒\n", I2C_WRITE_TIMEOUT_SEC);
 
     if (chdir(WORK_DIR) != 0) {
         fprintf(stderr, "[ERR] cd %s: %s\n", WORK_DIR, strerror(errno));
@@ -598,7 +761,11 @@ int main() {
 
     // 啟動時先讀一次 SPI Flash
     {
-        int rc = run_cmd("STARTUP_SPI_READ", "./SPI_Read", 10);
+        const char* panel_arg = get_panel_arg();
+        char spi_read_cmd[256];
+        std::snprintf(spi_read_cmd, sizeof(spi_read_cmd), "./SPI_Read %s", panel_arg);
+
+        int rc = run_cmd("STARTUP_SPI_READ", spi_read_cmd, 10);
         if (rc != 0)
             fprintf(stderr, "[WARN] 啟動讀取 SPI_Read 失敗 (code=%d)，繼續啟動\n", rc);
         else
@@ -607,9 +774,6 @@ int main() {
 
     fprintf(stderr, "[OK] Listening...%s\n",
             g_fd < 0 ? " (等待 UART 裝置連接...)" : "");
-
-    // uint8_t R_val = 0, G_val = 0, B_val = 0;
-    uint8_t R_ori = 0, G_ori = 0, B_ori = 0;
 
     while (true) {
         try_open_serial();
@@ -646,18 +810,48 @@ int main() {
 
         if (!(pfd.revents & POLLIN)) continue;
 
-        uint8_t frame[2];
-        if (!read_full(g_fd, frame, 2)) {
-            drop_serial("read failed");
+        // 讀取第一個 byte：命令碼 cmd
+        uint8_t cmd = 0;
+        if (!read_full(g_fd, &cmd, 1)) {
+            drop_serial("read cmd failed");
             continue;
         }
 
-        uint8_t cmd = frame[0];
-        uint8_t val = frame[1];
+        // 6. 接收 0x46 R_val, G_val, B_val (ACK B_val) show 指定灰階純色
+        if (cmd == CMD_SHOW_COLOR_RGB) {
+            uint8_t rgb[3];
+            if (!read_full(g_fd, rgb, 3)) {
+                drop_serial("read rgb parameters failed");
+                continue;
+            }
+            uint8_t rVal = rgb[0];
+            uint8_t gVal = rgb[1];
+            uint8_t bVal = rgb[2];
+            fprintf(stderr, "[CMD ] 0x46 (SHOW COLOR) R=%d G=%d B=%d (Demura=%s)\n",
+                    (int)rVal, (int)gVal, (int)bVal, g_demura_enabled ? "ON" : "OFF");
+
+            int rc = show_color(rVal, gVal, bVal, g_demura_enabled);
+
+            delay_before_ack();
+            uint8_t out[2] = { CMD_SHOW_COLOR_RGB, (rc == 0) ? bVal : (uint8_t)0xFF };
+            write_full(g_fd, out, 2);
+            fprintf(stderr, "[%s] reply %02X %02X (ACK B_val=%d)\n",
+                    (rc == 0) ? "ACK " : "FAIL", out[0], out[1], (int)bVal);
+            continue;
+        }
+
+        // 其餘標準 2-byte 指令：讀取第 2 個 byte (val)
+        uint8_t val = 0;
+        if (!read_full(g_fd, &val, 1)) {
+            drop_serial("read val failed");
+            continue;
+        }
+
+        uint8_t frame[2] = { cmd, val };
         fprintf(stderr, "[CMD ] cmd=%02X val=%02X\n", cmd, val);
 
         switch (cmd) {
-        case CMD_RESET:
+        case CMD_RESET: // 0x00 reset
         {
             fprintf(stderr, "[ACT ] Reset\n");
             tcflush(g_fd, TCIOFLUSH);
@@ -669,82 +863,54 @@ int main() {
             break;
         }
 
-        case CMD_UART_RECV:
-            fprintf(stderr, "[ACT ] Closing UART, running ./uart ...\n");
-            if (g_fd >= 0) { close(g_fd); g_fd = -1; }
-            {
-                int rc = run_cmd("UART_RECV", "./uart", 60);
-                if (reopen_serial_within(UART_REOPEN_WAIT_MS)) {
-                    delay_before_ack();
-                    send_result(g_fd, frame, rc == 0);
-                    fprintf(stderr, "[OK  ] Listening again...\n");
-                } else {
-                    fprintf(stderr, "[WARN] ./uart 後 %d ms 內 UART 未回來，"
-                                    "繼續以 DP 燒錄模式運作\n", UART_REOPEN_WAIT_MS);
-                }
+        case CMD_UART_RECV: // 0x01 baudrate 修改成 3000000 接收BIN，送出 reply 後再切回 57600
+        {
+            fprintf(stderr, "[ACT ] 切換 baudrate 至 3000000 接收 BIN ...\n");
+            // 1. 切換至 3,000,000 bps
+            set_serial_baud(g_fd, HIGH_BAUD);
+            // 2. 接收 BIN 資料及 Checksum
+            bool ok = receive_bin_data(g_fd, "test.bin");
+            // 3. 先在 3,000,000 bps 下送出 reply 01 01 (或失敗 01 FF)
+            delay_before_ack();
+            send_result(g_fd, frame, ok);
+            // 4. 確認發送完畢（tcdrain 確保緩衝區清空，延遲 50ms 確保實體 FIFO 傳輸完畢）
+            tcdrain(g_fd);
+            usleep(50 * 1000);
+            // 5. 切換回預設 57,600 bps
+            set_serial_baud(g_fd, DEFAULT_BAUD);
+            fprintf(stderr, "[ACT ] Baudrate 已還原為 57600\n");
+            break;
+        }
+
+        case CMD_SPI_WRITE: // 0x02 燒錄BIN到flash (SPI_write)
+        {
+            const char* panel_arg = get_panel_arg();
+            char spi_write_cmd[256];
+            std::snprintf(spi_write_cmd, sizeof(spi_write_cmd), "./SPI_Write %s test.bin", panel_arg);
+
+            int rc = run_cmd("SPI_WRITE", spi_write_cmd, 30);
+            delay_before_ack();
+            send_result(g_fd, frame, rc == 0);
+            break;
+        }
+
+        case CMD_DEMURA: // 0x04 demura 01:on/00:off
+        {
+            if (val == 0x01) {
+                g_demura_enabled = true;
+                fprintf(stderr, "[ACT ] Demura ON (0x01)\n");
+                delay_before_ack();
+                send_result(g_fd, frame, true);
+            } else if (val == 0x00) {
+                g_demura_enabled = false;
+                fprintf(stderr, "[ACT ] Demura OFF (0x00)\n");
+                delay_before_ack();
+                send_result(g_fd, frame, true);
+            } else {
+                fprintf(stderr, "[WARN] 無效的 Demura 參數 0x%02X (支援 01:on / 00:off)\n", val);
+                delay_before_ack();
+                send_result(g_fd, frame, false);
             }
-            break;
-
-        case CMD_SPI_WRITE:
-        {
-            int rc = run_cmd("SPI_WRITE", "./SPI_Write test.bin", 30);
-            delay_before_ack();
-            send_result(g_fd, frame, rc == 0);
-            break;
-        }
-
-        /* 0x04 / 0x05 / 0x06 先註解
-        case CMD_SET_R:
-            R_val = val;
-            fprintf(stderr, "[ACT ] Set R_val=%d (不顯示)\n", (int)R_val);
-            delay_before_ack();
-            send_ack(g_fd, frame);
-            break;
-
-        case CMD_SET_G:
-            G_val = val;
-            fprintf(stderr, "[ACT ] Set G_val=%d (不顯示)\n", (int)G_val);
-            delay_before_ack();
-            send_ack(g_fd, frame);
-            break;
-
-        case CMD_SHOW_RGB:
-        {
-            B_val = val;
-            fprintf(stderr, "[ACT ] Show MERGE  R=%d  G=%d  B=%d\n",
-                    (int)R_val, (int)G_val, (int)B_val);
-            int rc = run_show_rgb(R_val, G_val, B_val);
-            delay_before_ack();
-            send_result(g_fd, frame, rc == 0);
-            R_val = G_val = B_val = 0;
-            break;
-        }
-        */
-
-        // 0x07 / 0x08 / 0x09: 暫存 R、G 值，收到 B 值後透過 Socket IPC（端口 18888）或啟動 main.py 顯示純色
-        case CMD_SET_R_ORI:
-            R_ori = val;
-            fprintf(stderr, "[ACT ] Set R_ori=%d (不顯示)\n", (int)R_ori);
-            delay_before_ack();
-            send_ack(g_fd, frame);
-            break;
-
-        case CMD_SET_G_ORI:
-            G_ori = val;
-            fprintf(stderr, "[ACT ] Set G_ori=%d (不顯示)\n", (int)G_ori);
-            delay_before_ack();
-            send_ack(g_fd, frame);
-            break;
-
-        case CMD_SHOW_ORI:
-        {
-            B_ori = val;
-            fprintf(stderr, "[ACT ] Show Pure Color  R=%d  G=%d  B=%d\n",
-                    (int)R_ori, (int)G_ori, (int)B_ori);
-            int rc = run_show_rgb(R_ori, G_ori, B_ori);
-            delay_before_ack();
-            send_result(g_fd, frame, rc == 0);
-            R_ori = G_ori = B_ori = 0;
             break;
         }
 

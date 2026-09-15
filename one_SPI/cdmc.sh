@@ -8,7 +8,7 @@ set -e
 PROJ_DIR="/home/auo/Desktop/CDMC/one_SPI"
 
 # Uart
-UART_SRC="uart2.cpp"
+UART_SRC="uart.cpp"
 UART_BIN="uart"
 
 # SPI Write
@@ -64,7 +64,6 @@ echo
 echo "[2] Building ${SPI_BIN} ..."
 gcc -O2 -Wall -o "${SPI_BIN}" "${SPI_SRC}" \
     -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
-ln -sf "${SPI_BIN}" "SPIwrite" 2>/dev/null || true
 echo "      OK -> ${PROJ_DIR}/${SPI_BIN}"
 
 # SPI Read
@@ -72,7 +71,6 @@ echo
 echo "[2-1] Building ${SPI_READ_BIN} ..."
 gcc -O2 -Wall -o "${SPI_READ_BIN}" "${SPI_READ_SRC}" \
     -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
-ln -sf "${SPI_READ_BIN}" "SPIread" 2>/dev/null || true
 echo "      OK -> ${PROJ_DIR}/${SPI_READ_BIN}"
 
 # CDMC
