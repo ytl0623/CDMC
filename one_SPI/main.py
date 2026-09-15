@@ -398,7 +398,7 @@ class MarkedSlider(tk.Frame):
 
 
 class RGBFullscreenApp:
-    def __init__(self, root, initial_r=0, initial_g=0, initial_b=0, hide_panel=False):
+    def __init__(self, root, initial_r=0, initial_g=0, initial_b=0, hide_panel=False, hide_cursor=True):
         self.root = root
         self.root.title("RGB 全畫面顏色檢視器")
         
@@ -406,8 +406,13 @@ class RGBFullscreenApp:
         self.root.attributes("-fullscreen", True)
         self.root.configure(bg="#000000")
 
+        # 滑鼠游標設定 (預設隱藏，避免畫面顯示或光學量測時游標干擾)
+        self.cursor_visible = not hide_cursor
+        cursor_val = "none" if hide_cursor else ""
+        self.root.config(cursor=cursor_val)
+
         # 底層圖片標籤 (用於全螢幕顯示 BMP 圖片)
-        self.image_label = tk.Label(self.root, bg="#000000")
+        self.image_label = tk.Label(self.root, bg="#000000", cursor=cursor_val)
         self.current_bmp_photo = None
         self.current_bmp_path = None
         self.is_showing_bmp = False
@@ -425,6 +430,8 @@ class RGBFullscreenApp:
         self.root.bind("<P>", lambda e: self.step_fd_pattern(-1))        # P 上一個 FD Pattern
         self.root.bind("<c>", lambda e: self.show_pure_color())          # c 切回純色
         self.root.bind("<C>", lambda e: self.show_pure_color())          # C 切回純色
+        self.root.bind("<m>", self.toggle_cursor)                        # m/M 切換滑鼠游標顯示/隱藏
+        self.root.bind("<M>", self.toggle_cursor)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # 面板狀態與位置記憶 (加寬與加高以容納 FD Pattern 快捷按鈕)
@@ -445,14 +452,14 @@ class RGBFullscreenApp:
         self.g_var = tk.StringVar(value=str(max(0, min(255, int(initial_g)))))
         self.b_var = tk.StringVar(value=str(max(0, min(255, int(initial_b)))))
 
-        # 建立浮動可拖曳的控制面板
-        self.control_frame = tk.Frame(self.root, bg="#f0f0f0", bd=2, relief=tk.RAISED)
+        # 建立浮動可拖曳的控制面板 (面板內部維持箭頭游標，方便操作按鈕與滑桿)
+        self.control_frame = tk.Frame(self.root, bg="#f0f0f0", bd=2, relief=tk.RAISED, cursor="arrow")
         self.control_frame.place(x=self.panel_x, y=self.panel_y, width=self.panel_w, height=self.panel_h)
 
         # 頂部把手 (用於拖曳)
         self.drag_handle = tk.Label(
             self.control_frame,
-            text="RGB 控制 (按住拖曳 / Ctrl 開關 / [ ] 灰階切換)",
+            text="RGB 控制 (按住拖曳 / Ctrl 開關 / [ ] 灰階 / M 滑鼠)",
             bg="#505050",
             fg="white",
             font=("Arial", 10, "bold"),
@@ -697,6 +704,31 @@ class RGBFullscreenApp:
     def toggle_fullscreen(self, event=None):
         is_fs = self.root.attributes("-fullscreen")
         self.root.attributes("-fullscreen", not is_fs)
+
+    def show_cursor(self):
+        """顯示滑鼠游標"""
+        self.cursor_visible = True
+        self.root.config(cursor="")
+        self.image_label.config(cursor="")
+        if hasattr(self, "info_label") and self.is_panel_visible:
+            self.info_label.config(text="滑鼠游標: 已顯示")
+        print("[RGB_tool] 滑鼠游標: 已顯示")
+
+    def hide_cursor(self):
+        """隱藏滑鼠游標"""
+        self.cursor_visible = False
+        self.root.config(cursor="none")
+        self.image_label.config(cursor="none")
+        if hasattr(self, "info_label") and self.is_panel_visible:
+            self.info_label.config(text="滑鼠游標: 已隱藏")
+        print("[RGB_tool] 滑鼠游標: 已隱藏")
+
+    def toggle_cursor(self, event=None):
+        """切換滑鼠游標顯示/隱藏 (快捷鍵 M)"""
+        if self.cursor_visible:
+            self.hide_cursor()
+        else:
+            self.show_cursor()
 
     def on_slider_change(self, ch, val):
         if self._updating:
@@ -992,6 +1024,24 @@ class RGBFullscreenApp:
                         except Exception:
                             pass
                         conn.sendall(b"OK\n")
+                    elif data.upper() in ("CURSOR_ON", "SHOW_CURSOR"):
+                        try:
+                            self.root.after(0, self.show_cursor)
+                        except Exception:
+                            pass
+                        conn.sendall(b"OK\n")
+                    elif data.upper() in ("CURSOR_OFF", "HIDE_CURSOR"):
+                        try:
+                            self.root.after(0, self.hide_cursor)
+                        except Exception:
+                            pass
+                        conn.sendall(b"OK\n")
+                    elif data.upper() in ("CURSOR_TOGGLE", "TOGGLE_CURSOR"):
+                        try:
+                            self.root.after(0, self.toggle_cursor)
+                        except Exception:
+                            pass
+                        conn.sendall(b"OK\n")
                     elif data.upper() == "QUIT":
                         try:
                             self.root.after(0, self.on_close)
@@ -1047,6 +1097,15 @@ if __name__ == "__main__":
     has_args = False
     hide_panel = False
     bmp_target = None
+    hide_cursor = True  # 預設不顯示滑鼠游標
+
+    # 檢查是否有指定顯示/隱藏滑鼠參數
+    if "--show-cursor" in sys.argv:
+        hide_cursor = False
+        sys.argv.remove("--show-cursor")
+    elif "--hide-cursor" in sys.argv:
+        hide_cursor = True
+        sys.argv.remove("--hide-cursor")
 
     # 檢查是否有 BMP 相關參數
     for idx, arg in enumerate(sys.argv[1:], 1):
@@ -1108,7 +1167,13 @@ if __name__ == "__main__":
         parser.add_argument("-b", type=int, default=None)
         parser.add_argument("--bmp", "-B", type=str, default=None)
         parser.add_argument("--hide-panel", action="store_true")
+        parser.add_argument("--show-cursor", action="store_true", help="顯示滑鼠游標")
+        parser.add_argument("--hide-cursor", action="store_true", help="隱藏滑鼠游標 (預設)")
         args, _ = parser.parse_known_args()
+        if args.show_cursor:
+            hide_cursor = False
+        if args.hide_cursor:
+            hide_cursor = True
         if args.bmp:
             bmp_target = args.bmp
             has_args = True
@@ -1160,7 +1225,7 @@ if __name__ == "__main__":
             sys.exit(0)
 
     root = tk.Tk()
-    app = RGBFullscreenApp(root, initial_r=init_r, initial_g=init_g, initial_b=init_b, hide_panel=hide_panel)
+    app = RGBFullscreenApp(root, initial_r=init_r, initial_g=init_g, initial_b=init_b, hide_panel=hide_panel, hide_cursor=hide_cursor)
     app.start_ipc_server()
     if bmp_target:
         app.root.after(50, lambda: app.show_bmp(bmp_target))
