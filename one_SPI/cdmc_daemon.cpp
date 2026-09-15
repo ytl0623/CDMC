@@ -20,22 +20,23 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 
-static const char*   PORT         = "/dev/ttyUSB0";
-static const speed_t DEFAULT_BAUD = B57600;
-static const speed_t HIGH_BAUD    = B3000000;
-static const char*   WORK_DIR     = "/home/auo/Desktop/CDMC/one_SPI";
-static const char*   MAIN_PY_PATH = "/home/auo/Desktop/CDMC/one_SPI/main.py";
-static const char*   BMP_DIR      = "/home/auo/Desktop/CDMC/one_SPI/test";
-static const int     BMP_MIN      = 1;
-static const int     BMP_MAX      = 4;
+static const char*   PORT           = "/dev/ttyUSB0";
+static const speed_t DEFAULT_BAUD   = B57600;
+static const speed_t HIGH_BAUD      = B3000000;
+static const char*   WORK_DIR       = "/home/auo/Desktop/CDMC/one_SPI";
+static const char*   MAIN_PY_PATH   = "/home/auo/Desktop/CDMC/one_SPI/main.py";
+static const char*   BMP_DIR        = "/home/auo/Desktop/CDMC/one_SPI/test";
+static const char*   CDMC_FIFO_PATH = "/tmp/cdmc_cmd";
+static const int     BMP_MIN        = 1;
+static const int     BMP_MAX        = 4;
 
 static const int     I2C_WRITE_TIMEOUT_SEC = 30;
-static const int     POLL_TIMEOUT_MS  = 1000;
+static const int     POLL_TIMEOUT_MS       = 1000;
 
 static const int     SERIAL_RETRY_MS     = 1000;
 static const int     UART_REOPEN_WAIT_MS = 15000;
 
-#define MAX_PANELS 8
+#define MAX_PANELS 2
 
 static const uint8_t CMD_RESET          = 0x00;
 static const uint8_t CMD_UART_RECV      = 0x01;
@@ -59,7 +60,30 @@ static void delay_before_ack() {
     usleep(300 * 1000);
 }
 
-// ─── 開 UART ────────────────────────────────────
+// ─── 控制 GPU 補償模組 (透過 /tmp/cdmc_cmd FIFO) ─────────────
+static bool notify_gpu_cdmc(bool enable) {
+    // 必須使用 O_WRONLY | O_NONBLOCK，避免若 GPU 程式尚未啟動時造成 open 卡死阻塞
+    int fifo_fd = open(CDMC_FIFO_PATH, O_WRONLY | O_NONBLOCK);
+    if (fifo_fd < 0) {
+        fprintf(stderr, "[WARN] 無法開啟 %s (%s)，GPU 補償主程式可能未運行！\n",
+                CDMC_FIFO_PATH, strerror(errno));
+        return false;
+    }
+
+    const char* msg = enable ? "cmd=1\n" : "cmd=0\n";
+    ssize_t written = write(fifo_fd, msg, strlen(msg));
+    close(fifo_fd);
+
+    if (written > 0) {
+        fprintf(stderr, "[FIFO] 已成功通知 GPU 補償模組: %s", msg);
+        return true;
+    } else {
+        fprintf(stderr, "[ERR ] 寫入 %s 失敗: %s\n", CDMC_FIFO_PATH, strerror(errno));
+        return false;
+    }
+}
+
+// ─── 開啟 UART ────────────────────────────────────
 static int open_serial(speed_t baud = DEFAULT_BAUD) {
     int fd = open(PORT, O_RDWR | O_NOCTTY);
     if (fd < 0) {
@@ -255,7 +279,6 @@ static int run_cmd(const char* desc, const char* cmd, int timeout_sec = 15) {
 // ══════════════════════════════════════════════════
 static char    g_xenv[512]       = "";
 static bool    g_x_usable        = false;
-static int64_t g_x_last_probe_ms = -1000000;
 
 static bool try_x_env(const char* disp, const char* xauth) {
     char cmd[768];
@@ -288,9 +311,7 @@ static bool try_x_env(const char* disp, const char* xauth) {
 }
 
 static bool probe_x_env() {
-    g_x_last_probe_ms = now_ms();
     g_xenv[0] = '\0';
-
     static const char* displays[] = { ":0", ":1", nullptr };
 
     char cands[24][256];
@@ -298,7 +319,6 @@ static bool probe_x_env() {
     cands[nc][0] = '\0'; nc++;
 
     {
-            {
         DIR* d = opendir("/run/user");
         if (d) {
             struct dirent* e;
@@ -325,7 +345,6 @@ static bool probe_x_env() {
             closedir(d);
         }
     }
-    }
     if (nc < 23) { std::snprintf(cands[nc], sizeof(cands[0]),
                                  "/var/run/lightdm/root/:0"); nc++; }
     if (nc < 24) { std::snprintf(cands[nc], sizeof(cands[0]),
@@ -349,8 +368,6 @@ static bool probe_x_env() {
 // ══════════════════════════════════════════════════
 //  面板初始化（供 UART CMD_RESET 調用）
 // ══════════════════════════════════════════════════
-
-// 解析 I2C_Write 的 bitmask 離開碼
 static void report_burn_result(int rc) {
     if (rc == 0) {
         fprintf(stderr, "[OK  ] 所有 FT4222 初始化完成\n");
@@ -376,7 +393,6 @@ static void report_burn_result(int rc) {
 //  面板數量動態偵測 (目前單片 USB 1，亦相容雙片)
 // ══════════════════════════════════════════════════
 static const char* get_panel_arg() {
-    // 檢查 USB 埠位 1-2.1 (panel 0 / LEFT) 與 1-2.3 (panel 1 / RIGHT)
     bool p0 = (access("/sys/bus/usb/devices/1-2.1", F_OK) == 0);
     bool p1 = (access("/sys/bus/usb/devices/1-2.3", F_OK) == 0);
 
@@ -390,7 +406,6 @@ static const char* get_panel_arg() {
         fprintf(stderr, "[PANEL] 偵測到單面板 (1-2.3 連接) -> 使用 --panel 1\n");
         return "--panel 1";
     } else {
-        // 預設為目前單片 panel 0 (USB 1)
         fprintf(stderr, "[PANEL] 未由 sysfs 偵測到面板，預設使用 --panel 0 (USB 1)\n");
         return "--panel 0";
     }
@@ -404,7 +419,7 @@ static bool do_panel_init(const char* why) {
     int rc = run_cmd(why, i2c_cmd, I2C_WRITE_TIMEOUT_SEC);
     report_burn_result(rc);
 
-    // 若 I2C 初始化成功，接著補燒 Gamma，確保 reset 後面板 Gamma 正常
+    // 若 I2C 初始化成功，接著補寫 Gamma
     if (rc == 0) {
         char gamma_cmd[256];
         std::snprintf(gamma_cmd, sizeof(gamma_cmd), "./Gamma_Write %s", panel_arg);
@@ -415,17 +430,6 @@ static bool do_panel_init(const char* why) {
     }
 
     return rc == 0;
-}
-
-static bool reopen_serial_within(int ms) {
-    int64_t t0 = now_ms();
-    while (now_ms() - t0 < ms) {
-        g_next_serial_try_ms = 0;
-        try_open_serial();
-        if (g_fd >= 0) return true;
-        usleep(200 * 1000);
-    }
-    return false;
 }
 
 // ─── 顯示流程 ──────────────────────────────────────
@@ -472,23 +476,18 @@ static bool send_rgb_socket(uint8_t r, uint8_t g, uint8_t b) {
     int rlen = recv(sock, reply, sizeof(reply) - 1, 0);
     close(sock);
 
-    if (rlen > 0 && strstr(reply, "OK")) {
-        return true;
-    }
-    return false;
+    return (rlen > 0 && strstr(reply, "OK"));
 }
 
 static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     fprintf(stderr, "[RGB ] Request pure color: R=%d G=%d B=%d\n",
             (int)rVal, (int)gVal, (int)bVal);
 
-    // 1. 嘗試透過 socket 發送給已在運行的 main.py
     if (send_rgb_socket(rVal, gVal, bVal)) {
         fprintf(stderr, "[RGB ] Updated color via socket IPC successfully.\n");
         return 0;
     }
 
-    // 2. 若 socket 連線失敗，代表 main.py 尚未啟動，尋找路徑並啟動
     const char* py_path = find_rgb_tool_path();
     if (!py_path) {
         fprintf(stderr, "[ERR ] Cannot find main.py for RGB tool!\n");
@@ -508,7 +507,6 @@ static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     fprintf(stderr, "[RGB ] Launching RGB tool: %s\n", launch_cmd);
     system(launch_cmd);
 
-    // 3. 等待 main.py 啟動就緒並透過 socket 確認
     bool ok = false;
     for (int i = 0; i < 15; i++) {
         usleep(100 * 1000); // 100ms
@@ -533,7 +531,7 @@ static bool send_bmp_socket(const char* target) {
 
     struct timeval tv;
     tv.tv_sec = 0;
-    tv.tv_usec = 300000; // 300ms timeout
+    tv.tv_usec = 300000; // 300ms
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
 
@@ -562,22 +560,17 @@ static bool send_bmp_socket(const char* target) {
     int rlen = recv(sock, reply, sizeof(reply) - 1, 0);
     close(sock);
 
-    if (rlen > 0 && strstr(reply, "OK")) {
-        return true;
-    }
-    return false;
+    return (rlen > 0 && strstr(reply, "OK"));
 }
 
 static int run_show_bmp(uint8_t idx) {
     fprintf(stderr, "[BMP ] Request show BMP index=%d\n", (int)idx);
 
-    // 測試圖片只有 1-4.bmp 其餘報錯
     if (idx < BMP_MIN || idx > BMP_MAX) {
         fprintf(stderr, "[ERR ] 測試圖片只有 1-4.bmp，其餘報錯！(無效 index=%d)\n", (int)idx);
         return -1;
     }
 
-    // 1. 測試圖片唯一路徑: /home/auo/Desktop/CDMC/one_SPI/test
     char target[256];
     std::snprintf(target, sizeof(target), "%s/%d.bmp", BMP_DIR, (int)idx);
 
@@ -586,13 +579,11 @@ static int run_show_bmp(uint8_t idx) {
         return -1;
     }
 
-    // 2. 嘗試透過 socket 發送給已在運行的 main.py
     if (send_bmp_socket(target)) {
         fprintf(stderr, "[BMP ] Updated BMP via socket IPC successfully (target: %s).\n", target);
         return 0;
     }
 
-    // 3. 若 socket 連線失敗，代表 main.py 尚未啟動，尋找路徑並啟動
     const char* py_path = find_rgb_tool_path();
     if (!py_path) {
         fprintf(stderr, "[ERR ] Cannot find main.py for RGB/BMP tool!\n");
@@ -612,10 +603,9 @@ static int run_show_bmp(uint8_t idx) {
     fprintf(stderr, "[BMP ] Launching main.py: %s\n", launch_cmd);
     system(launch_cmd);
 
-    // 4. 等待 main.py 啟動就緒並透過 socket 確認
     bool ok = false;
     for (int i = 0; i < 15; i++) {
-        usleep(100 * 1000); // 100ms
+        usleep(100 * 1000);
         if (send_bmp_socket(target)) {
             ok = true;
             break;
@@ -654,7 +644,7 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
         pfd.events  = POLLIN;
         pfd.revents = 0;
 
-        int pr = poll(&pfd, 1, 3000); // 3 秒無資料逾時
+        int pr = poll(&pfd, 1, 3000);
         if (pr <= 0) {
             fprintf(stderr, "\n[ERR ] 接收 BIN 超時 (已接收 %ld/%ld bytes)\n", total_rx, TOTAL_BYTES);
             free(raw_buf);
@@ -693,13 +683,11 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
     }
     fprintf(stderr, "\n");
 
-    // 計算 CheckSum (累加)
     uint32_t calc_checksum = 0;
     for (long i = 0; i < FILE_BYTES; i++) {
         calc_checksum += raw_buf[i];
     }
 
-    // 解析接收到的 CheckSum（末尾 4 bytes 小端序）
     uint32_t recv_checksum =
           (uint32_t)raw_buf[FILE_BYTES + 0]
         | ((uint32_t)raw_buf[FILE_BYTES + 1] << 8)
@@ -733,10 +721,12 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
     return ok;
 }
 
-// ─── 顯示指定顏色（無論 Demura 開關，皆透過 main.py 顯示純色）───────
+// ─── 顯示指定顏色（連動通知 GPU 模組 CDMC 狀態）───────
 static int show_color(uint8_t rVal, uint8_t gVal, uint8_t bVal, bool demura_on) {
     fprintf(stderr, "[ACT ] Show Pure Color via main.py: R=%d G=%d B=%d (Demura=%s)\n",
             (int)rVal, (int)gVal, (int)bVal, demura_on ? "ON" : "OFF");
+    // 同步確保 GPU 端 CDMC 狀態與當前設定一致
+    notify_gpu_cdmc(demura_on);
     return run_show_rgb(rVal, gVal, bVal);
 }
 
@@ -756,21 +746,7 @@ int main() {
     }
 
     try_open_serial();
-
     probe_x_env();
-
-    // // 啟動時先讀一次 SPI Flash
-    // {
-    //     const char* panel_arg = get_panel_arg();
-    //     char spi_read_cmd[256];
-    //     std::snprintf(spi_read_cmd, sizeof(spi_read_cmd), "./SPI_Read %s", panel_arg);
-
-    //     int rc = run_cmd("STARTUP_SPI_READ", spi_read_cmd, 10);
-    //     if (rc != 0)
-    //         fprintf(stderr, "[WARN] 啟動讀取 SPI_Read 失敗 (code=%d)，繼續啟動\n", rc);
-    //     else
-    //         fprintf(stderr, "[OK  ] 啟動讀取 SPI_Read 完成\n");
-    // }
 
     fprintf(stderr, "[OK] Listening...%s\n",
             g_fd < 0 ? " (等待 UART 裝置連接...)" : "");
@@ -810,14 +786,14 @@ int main() {
 
         if (!(pfd.revents & POLLIN)) continue;
 
-        // 讀取第一個 byte：命令碼 cmd
+        // 讀取第 1 個 byte：命令碼 cmd
         uint8_t cmd = 0;
         if (!read_full(g_fd, &cmd, 1)) {
             drop_serial("read cmd failed");
             continue;
         }
 
-        // 6. 接收 0x46 R_val, G_val, B_val (ACK B_val) show 指定灰階純色
+        // 指令 0x46: 接收 0x46 R_val, G_val, B_val (ACK B_val)
         if (cmd == CMD_SHOW_COLOR_RGB) {
             uint8_t rgb[3];
             if (!read_full(g_fd, rgb, 3)) {
@@ -856,33 +832,35 @@ int main() {
             fprintf(stderr, "[ACT ] Reset\n");
             tcflush(g_fd, TCIOFLUSH);
 
+            // 重置面板
             bool ok = do_panel_init("RESET_I2C_INIT");
+
+            // 同步重設 CDMC 開關為 OFF
+            g_demura_enabled = false;
+            notify_gpu_cdmc(false);
 
             delay_before_ack();
             send_result(g_fd, frame, ok);
             break;
         }
 
-        case CMD_UART_RECV: // 0x01 baudrate 修改成 3000000 接收BIN，送出 reply 後再切回 57600
+        case CMD_UART_RECV: // 0x01 切換成 3,000,000 bps 接收 BIN，回覆後切回 57,600
         {
             fprintf(stderr, "[ACT ] 切換 baudrate 至 3000000 接收 BIN ...\n");
-            // 1. 切換至 3,000,000 bps
             set_serial_baud(g_fd, HIGH_BAUD);
-            // 2. 接收 BIN 資料及 Checksum
             bool ok = receive_bin_data(g_fd, "test.bin");
-            // 3. 先在 3,000,000 bps 下送出 reply 01 01 (或失敗 01 FF)
+
             delay_before_ack();
             send_result(g_fd, frame, ok);
-            // 4. 確認發送完畢（tcdrain 確保緩衝區清空，延遲 50ms 確保實體 FIFO 傳輸完畢）
+
             tcdrain(g_fd);
             usleep(50 * 1000);
-            // 5. 切換回預設 57,600 bps
             set_serial_baud(g_fd, DEFAULT_BAUD);
             fprintf(stderr, "[ACT ] Baudrate 已還原為 57600\n");
             break;
         }
 
-        case CMD_SPI_WRITE: // 0x02 燒錄BIN到flash (SPI_write)
+        case CMD_SPI_WRITE: // 0x02 燒錄 BIN 到 flash (SPI_write)
         {
             const char* panel_arg = get_panel_arg();
             char spi_write_cmd[256];
@@ -894,18 +872,22 @@ int main() {
             break;
         }
 
-        case CMD_DEMURA: // 0x04 demura 01:on/00:off
+        case CMD_DEMURA: // 0x04 demura 01:on / 00:off
         {
             if (val == 0x01) {
                 g_demura_enabled = true;
                 fprintf(stderr, "[ACT ] Demura ON (0x01)\n");
+                // 【關鍵修正】通知 GPU 補償主程式開啟 CDMC
+                bool ok = notify_gpu_cdmc(true);
                 delay_before_ack();
-                send_result(g_fd, frame, true);
+                send_result(g_fd, frame, ok);
             } else if (val == 0x00) {
                 g_demura_enabled = false;
                 fprintf(stderr, "[ACT ] Demura OFF (0x00)\n");
+                // 【關鍵修正】通知 GPU 補償主程式關閉 CDMC
+                bool ok = notify_gpu_cdmc(false);
                 delay_before_ack();
-                send_result(g_fd, frame, true);
+                send_result(g_fd, frame, ok);
             } else {
                 fprintf(stderr, "[WARN] 無效的 Demura 參數 0x%02X (支援 01:on / 00:off)\n", val);
                 delay_before_ack();
@@ -914,16 +896,16 @@ int main() {
             break;
         }
 
-        case CMD_SHOW_BMP:
+        case CMD_SHOW_BMP: // 0x0A 顯示指定測試圖 (1-4)
         {
-            fprintf(stderr, "[ACT ] Show BMP  index=%d\n", (int)val);
+            fprintf(stderr, "[ACT ] Show BMP index=%d\n", (int)val);
             int rc = run_show_bmp(val);
             delay_before_ack();
             send_result(g_fd, frame, rc == 0);
             break;
         }
 
-        case CMD_ENTER_UPDATE:
+        case CMD_ENTER_UPDATE: // 0x0B
         {
             delay_before_ack();
             send_ack(g_fd, frame);
