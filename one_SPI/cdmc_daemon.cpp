@@ -832,12 +832,21 @@ int main() {
             fprintf(stderr, "[ACT ] Reset\n");
             tcflush(g_fd, TCIOFLUSH);
 
-            // 重置面板
+            // 1. 重置面板硬體 (I2C + Gamma)
             bool ok = do_panel_init("RESET_I2C_INIT");
 
-            // 同步重設 CDMC 開關為 OFF
+            // 2. 同步重設 CDMC 開關為 OFF
             g_demura_enabled = false;
             notify_gpu_cdmc(false);
+
+            // 3. 【關鍵】：以非同步背景 (nohup &) 啟動自動化校正流程
+            // 腳本會自動讀取 Demo 目錄的 config.csv、在 CDMC 目錄讀取 Flash BIN、
+            // 還原 28 張 BMP 並拼接後，更新 config.csv 並啟動 run_demo.sh
+            if (ok) {
+                const char* pipe_cmd = "nohup /home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh > /tmp/pipeline.log 2>&1 &";
+                fprintf(stderr, "[ACT ] 啟動背景自動化校正流程: %s\n", pipe_cmd);
+                system(pipe_cmd);
+            }
 
             delay_before_ack();
             send_result(g_fd, frame, ok);
