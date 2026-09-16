@@ -5,7 +5,7 @@
 # sudo journalctl -u init.service -f
 
 [Unit]
-Description=Panel Init
+Description=Panel Init & Auto Pipeline
 After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 Before=dbv.service cdmc.service
@@ -21,7 +21,10 @@ ExecStartPre=/bin/sleep 1
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/I2C_Write
 ExecStart=/bin/sleep 0.5
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
+ExecStart=/bin/sleep 0.5
+ExecStart=/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh
 
+KillMode=process
 TimeoutStartSec=600
 StandardOutput=journal
 StandardError=journal
