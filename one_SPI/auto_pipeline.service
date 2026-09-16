@@ -1,0 +1,32 @@
+# sudo systemctl stop startup_OS_demura.service
+# sudo systemctl disable startup_OS_demura.service
+
+# sudo cp auto_pipeline.service /etc/systemd/system/auto_pipeline.service
+# sudo systemctl daemon-reload
+# sudo systemctl enable auto_pipeline.service
+# sudo systemctl restart auto_pipeline.service
+# sudo journalctl -u auto_pipeline.service -f
+
+[Unit]
+Description=CDMC Auto Pipeline & Demura Display
+After=init.service
+Wants=init.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
+Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
+
+ExecStartPre=/bin/sleep 0.5
+ExecStart=/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh
+
+KillMode=process
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=auto_pipeline
+
+[Install]
+WantedBy=multi-user.target
