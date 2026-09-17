@@ -3,6 +3,7 @@
 # sudo systemctl enable init.service
 # sudo systemctl restart init.service
 # sudo journalctl -u init.service -f
+# ls -ltr /etc/systemd/system/*.service
 
 [Unit]
 Description=Panel Init
@@ -18,7 +19,7 @@ WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
 Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
 
 ExecStartPre=/bin/sleep 1
-ExecStart=/home/auo/Desktop/CDMC/one_SPI/I2C_Write
+ExecStart=-/home/auo/Desktop/CDMC/one_SPI/I2C_Write # ignore error
 ExecStart=/bin/sleep 0.5
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
 

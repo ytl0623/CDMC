@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <ctime>
+#include <csignal>
 #include <fcntl.h>
 #include <unistd.h>
 #include <termios.h>
@@ -63,7 +64,15 @@ static void delay_before_ack() {
 // ─── 控制 GPU 補償模組 (透過 /tmp/cdmc_cmd FIFO) ─────────────
 static bool notify_gpu_cdmc(bool enable) {
     // 必須使用 O_WRONLY | O_NONBLOCK，避免若 GPU 程式尚未啟動時造成 open 卡死阻塞
-    int fifo_fd = open(CDMC_FIFO_PATH, O_WRONLY | O_NONBLOCK);
+    // 加入短暫重試機制，避免在 GPU 模組重啟過程中因短暫 ENOENT/ENXIO 失敗
+    int fifo_fd = -1;
+    for (int retry = 0; retry < 5; retry++) {
+        fifo_fd = open(CDMC_FIFO_PATH, O_WRONLY | O_NONBLOCK);
+        if (fifo_fd >= 0) break;
+        if (errno != ENOENT && errno != ENXIO) break;
+        usleep(50 * 1000); // 50ms
+    }
+
     if (fifo_fd < 0) {
         fprintf(stderr, "[WARN] 無法開啟 %s (%s)，GPU 補償主程式可能未運行！\n",
                 CDMC_FIFO_PATH, strerror(errno));
@@ -187,10 +196,31 @@ static void drop_serial(const char* why) {
 }
 
 // ─── 讀 / 寫 ─────────────────────────────────────
-static bool read_full(int fd, uint8_t* buf, int n) {
+static bool read_full(int fd, uint8_t* buf, int n, int timeout_ms = 1000) {
     if (fd < 0) return false;
     int got = 0, zero_reads = 0;
     while (got < n) {
+        struct pollfd pfd;
+        pfd.fd      = fd;
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "[ERR] read_full poll 錯誤: %s\n", strerror(errno));
+            return false;
+        }
+        if (pr == 0) {
+            fprintf(stderr, "[ERR] read_full 超時 (%d ms 未收到剩餘資料，已收 %d/%d bytes)\n",
+                    timeout_ms, got, n);
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            fprintf(stderr, "[ERR] read_full poll 異常 (revents=0x%X)\n", pfd.revents);
+            return false;
+        }
+
         int r = read(fd, buf + got, n - got);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -198,7 +228,7 @@ static bool read_full(int fd, uint8_t* buf, int n) {
             return false;
         }
         if (r == 0) {
-            if (++zero_reads > 100) {
+            if (++zero_reads > 50) {
                 fprintf(stderr, "[ERR] read 連續回傳 0，判定斷線\n");
                 return false;
             }
@@ -312,7 +342,8 @@ static bool try_x_env(const char* disp, const char* xauth) {
 
 static bool probe_x_env() {
     g_xenv[0] = '\0';
-    static const char* displays[] = { ":0", ":1", nullptr };
+    // 指定鎖定虛擬桌面 :1 (GPU 模組固定抓取 DISPLAY=:1)
+    static const char* displays[] = { ":1", nullptr };
 
     char cands[24][256];
     int  nc = 0;
@@ -501,7 +532,7 @@ static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     char launch_cmd[1024];
     std::snprintf(launch_cmd, sizeof(launch_cmd),
         "nohup env %s python3 \"%s\" %d %d %d >/dev/null 2>&1 &",
-        (g_xenv[0] ? g_xenv : "DISPLAY=:0"),
+        (g_xenv[0] ? g_xenv : "DISPLAY=:1"),
         py_path, (int)rVal, (int)gVal, (int)bVal);
 
     fprintf(stderr, "[RGB ] Launching RGB tool: %s\n", launch_cmd);
@@ -519,10 +550,10 @@ static int run_show_rgb(uint8_t rVal, uint8_t gVal, uint8_t bVal) {
     if (ok) {
         fprintf(stderr, "[RGB ] RGB tool started and synchronized.\n");
     } else {
-        fprintf(stderr, "[WARN] RGB tool launched in background, continuing.\n");
+        fprintf(stderr, "[ERR ] RGB tool failed to start or synchronize via socket!\n");
     }
 
-    return 0;
+    return ok ? 0 : -1;
 }
 
 static bool send_bmp_socket(const char* target) {
@@ -597,7 +628,7 @@ static int run_show_bmp(uint8_t idx) {
     char launch_cmd[1024];
     std::snprintf(launch_cmd, sizeof(launch_cmd),
         "nohup env %s python3 \"%s\" --bmp \"%s\" >/dev/null 2>&1 &",
-        (g_xenv[0] ? g_xenv : "DISPLAY=:0"),
+        (g_xenv[0] ? g_xenv : "DISPLAY=:1"),
         py_path, target);
 
     fprintf(stderr, "[BMP ] Launching main.py: %s\n", launch_cmd);
@@ -615,10 +646,10 @@ static int run_show_bmp(uint8_t idx) {
     if (ok) {
         fprintf(stderr, "[BMP ] RGB/BMP tool started and displayed BMP successfully.\n");
     } else {
-        fprintf(stderr, "[WARN] RGB/BMP tool launched in background, continuing.\n");
+        fprintf(stderr, "[ERR ] RGB/BMP tool failed to start or display BMP via socket!\n");
     }
 
-    return 0;
+    return ok ? 0 : -1;
 }
 
 // ─── 高速接收 BIN 資料 (3,000,000 bps) ─────────────
@@ -633,8 +664,9 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
         return false;
     }
 
-    long    total_rx = 0;
-    int64_t t_start  = now_ms();
+    long    total_rx   = 0;
+    int     zero_reads = 0;
+    int64_t t_start    = now_ms();
 
     fprintf(stderr, "[BIN ] 開始接收 BIN 資料: 預期 %ld bytes @ 3000000 bps ...\n", TOTAL_BYTES);
 
@@ -667,9 +699,16 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
             return false;
         }
         if (n == 0) {
+            if (++zero_reads > 100) {
+                fprintf(stderr, "\n[ERR ] read 連續回傳 0，判定 UART 斷線 (已收 %ld/%ld bytes)\n",
+                        total_rx, TOTAL_BYTES);
+                free(raw_buf);
+                return false;
+            }
             usleep(1000);
             continue;
         }
+        zero_reads = 0;
 
         total_rx += n;
 
@@ -736,6 +775,9 @@ int main() {
         fprintf(stderr, "[ERR] 需要 sudo 執行\n");
         return 1;
     }
+
+    // 忽略 SIGPIPE，避免對端 (FIFO/Socket) 關閉時導致 Daemon 崩潰閃退
+    signal(SIGPIPE, SIG_IGN);
 
     fprintf(stderr, "===== CDMC Control Daemon =====\n");
     fprintf(stderr, "[CFG ] 預設波特率 57600，燒錄逾時 %d 秒\n", I2C_WRITE_TIMEOUT_SEC);
@@ -839,15 +881,6 @@ int main() {
             g_demura_enabled = false;
             notify_gpu_cdmc(false);
 
-            // 3. 【關鍵】：以非同步背景 (nohup &) 啟動自動化校正流程
-            // 腳本會自動讀取 Demo 目錄的 config.csv、在 CDMC 目錄讀取 Flash BIN、
-            // 還原 28 張 BMP 並拼接後，更新 config.csv 並啟動 run_demo.sh
-            if (ok) {
-                const char* pipe_cmd = "nohup /home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh > /tmp/pipeline.log 2>&1 &";
-                fprintf(stderr, "[ACT ] 啟動背景自動化校正流程: %s\n", pipe_cmd);
-                system(pipe_cmd);
-            }
-
             delay_before_ack();
             send_result(g_fd, frame, ok);
             break;
@@ -875,9 +908,44 @@ int main() {
             char spi_write_cmd[256];
             std::snprintf(spi_write_cmd, sizeof(spi_write_cmd), "./SPI_Write %s test.bin", panel_arg);
 
+            // 1. 先執行 SPI 燒錄 (逾時 90 秒)
             int rc = run_cmd("SPI_WRITE", spi_write_cmd, 90);
+            bool ok = (rc == 0);
+
+            // 2. 【做法 B 同步等待】：燒錄成功後，同步執行自動化校正流程與重啟主程式
+            //    確保 Flash 回讀、28 張 BMP 產檔與 GPU 主程式啟動完全就緒 (逾時 30 秒)
+            if (ok) {
+                g_demura_enabled = false;
+                fprintf(stderr, "[ACT ] 燒錄成功，同步執行自動化校正流程與重啟主程式...\n");
+
+                int prc = run_cmd("AUTO_PIPELINE",
+                                  "/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh > /tmp/pipeline.log 2>&1",
+                                  30);
+                ok = (prc == 0);
+
+                if (ok) {
+                    // 3. 確認 GPU 主程式通訊管道 (/tmp/cdmc_cmd) 已建立就緒（最多等待 3 秒）
+                    bool fifo_ready = false;
+                    for (int i = 0; i < 30; i++) {
+                        if (access(CDMC_FIFO_PATH, F_OK) == 0) {
+                            fifo_ready = true;
+                            break;
+                        }
+                        usleep(100 * 1000);
+                    }
+                    if (fifo_ready) {
+                        fprintf(stderr, "[ACT ] GPU 補償主程式與通訊管道已完全就緒。\n");
+                    } else {
+                        fprintf(stderr, "[WARN] auto_pipeline.sh 已結束，但尚未偵測到 %s\n", CDMC_FIFO_PATH);
+                    }
+                } else {
+                    fprintf(stderr, "[ERR ] auto_pipeline.sh 執行失敗 (code=%d)\n", prc);
+                }
+            }
+
+            // 4. 一切完全就緒後，才回送 ACK 給上位機
             delay_before_ack();
-            send_result(g_fd, frame, rc == 0);
+            send_result(g_fd, frame, ok);
             break;
         }
 

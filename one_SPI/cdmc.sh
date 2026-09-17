@@ -73,13 +73,13 @@ gcc -O2 -Wall -o "${SPI_READ_BIN}" "${SPI_READ_SRC}" \
     -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
 echo "      OK -> ${PROJ_DIR}/${SPI_READ_BIN}"
 
-# CDMC
-echo
-echo "[3] Building ${CDMC_BIN} ..."
-g++ -O3 -std=c++17 -fopenmp "${CDMC_SRC}" \
-    -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,. \
-    -o "${CDMC_BIN}"
-echo "      OK -> ${PROJ_DIR}/${CDMC_BIN}"
+# # CDMC
+# echo
+# echo "[3] Building ${CDMC_BIN} ..."
+# g++ -O3 -std=c++17 -fopenmp "${CDMC_SRC}" \
+#     -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,. \
+#     -o "${CDMC_BIN}"
+# echo "      OK -> ${PROJ_DIR}/${CDMC_BIN}"
 
 # Daemon
 echo
