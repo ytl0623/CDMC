@@ -17,8 +17,8 @@ gcc -O2 -Wall -o SPI_Write SPI_Write.c \
  *   sudo ./SPI_Write --file0 a.bin --file1 b.bin  兩片分別指定不同檔案
  *
  * 選項：
- *   --no-verify       略過讀回驗證 (預設會讀回並比對 Checksum)
- *   --single-verify   使用 Single SPI 讀回驗證 (預設使用 QSPI 1-1-4 快速驗證)
+ *   --no-verify       略過讀回驗證 (預設會以 Single SPI 讀回並比對 Checksum)
+ *   --single-verify   使用 Single SPI 讀回驗證 (相容性保留，預設即為 Single SPI 驗證)
  *
  * 離開碼：bitmask。bit0=第0片失敗, bit1=第1片失敗 ... 0 表示全部成功。
  */
@@ -677,7 +677,7 @@ static int ProcessWritePanel(int panelIdx, const char *binFilename, bool doVerif
     LogMsg(m->name, "燒錄完成, 耗時: %.2f 秒 (平均 %.2f KB/s)\n",
            write_time, (total_bytes / 1024.0) / (write_time > 0 ? write_time : 1));
 
-    /* STEP 3: 讀取並驗證 */
+    /* STEP 3: 讀取並驗證 (資料區支援 QSPI 快速讀取，尾端 Checksum 一律使用 Single SPI 0x03 CLK_DIV_8) */
     int total_match = 1;
     uint32_t first_mismatch = 0xFFFFFFFF;
     uint32_t tail_checksum_RD = 0;
@@ -690,8 +690,8 @@ static int ProcessWritePanel(int panelIdx, const char *binFilename, bool doVerif
             LogMsg(m->name, "正在以 QSPI (1-1-4 CMD 0x6B) 快速驗證資料 (%ld bytes)...\n", file_size);
             struct timespec tVerifyStart = TimeNow();
 
-            /* 切換至 QSPI 模式 */
-            ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_QUAD, CLK_DIV_4,
+            /* 切換至 QSPI 模式 (CLK_DIV_8) */
+            ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_QUAD, CLK_DIV_8,
                                                  CLK_IDLE_LOW, CLK_LEADING, 0x01);
             if (ft4222Status != FT4222_OK)
             {
@@ -758,12 +758,12 @@ static int ProcessWritePanel(int panelIdx, const char *binFilename, bool doVerif
             free(rx_chunk);
             FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
 
-            /* 切換回 Single SPI 讀取尾端 4-byte Checksum */
+            /* Checksum 讀取：切換為 Single SPI (CMD 0x03, CLK_DIV_8) 專責讀取尾端 4 bytes Checksum */
             FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
                                   CLK_IDLE_LOW, CLK_LEADING, 0x01);
             uint32_t tail_addr = (uint32_t)file_size;
             uint8_t read_cmd[4] = {
-                CMD_READ_DATA,
+                CMD_READ_DATA, // 0x03
                 (uint8_t)((tail_addr >> 16) & 0xFF),
                 (uint8_t)((tail_addr >> 8) & 0xFF),
                 (uint8_t)(tail_addr & 0xFF)
@@ -850,13 +850,13 @@ fallback_single_verify:
     struct timespec tPanelEnd = TimeNow();
     double totalSec = TimeDiffSec(tPanelStart, tPanelEnd);
 
-    bool pass = write_ok && (!doVerify || (total_match && (write_checksum == read_checksum)));
+    bool pass = write_ok && (!doVerify || (total_match && (write_checksum == read_checksum) && (tail_checksum_RD == write_checksum)));
 
     LogMsg(m->name, "---------------- 總結 ----------------\n");
     LogMsg(m->name, "Flash ID     : %02X %02X %02X\n", id_buf[0], id_buf[1], id_buf[2]);
     LogMsg(m->name, "寫入 Checksum: 0x%08X\n", write_checksum);
     if (doVerify)
-        LogMsg(m->name, "回讀 Checksum: 0x%08X (尾端驗證: 0x%08X %s)\n",
+        LogMsg(m->name, "回讀 Checksum: 0x%08X (Single SPI 0x03 尾端驗證: 0x%08X %s)\n",
                read_checksum, tail_checksum_RD,
                (tail_checksum_RD == write_checksum ? "OK" : "MISMATCH"));
     LogMsg(m->name, "擦除時間     : %.2f 秒\n", erase_time);
@@ -914,7 +914,7 @@ static void Usage(const char *prog)
         "  --panel <N>       只燒錄第 N 片 (0~%d, 可重複)\n"
         "  --usb <X-Y.Z>     依實體 USB 埠位指定 (可重複)\n"
         "  --no-verify       略過讀回驗證 (預設開啟驗證)\n"
-        "  --single-verify   使用 Single SPI 驗證 (預設為 QSPI 快速驗證)\n"
+        "  --single-verify   使用 Single SPI 全程驗證 (預設為 QSPI 資料快速驗證 + Single SPI 尾端校驗碼驗證)\n"
         "  --file0 <檔名>    指定 panel0 (LEFT) 的 bin 檔\n"
         "  --file1 <檔名>    指定 panel1 (RIGHT) 的 bin 檔\n"
         "  [檔案.bin]        輸入檔案 (若無指定則預設為 test.bin)\n"

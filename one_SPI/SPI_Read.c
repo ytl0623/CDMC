@@ -99,8 +99,8 @@ static const PanelMap g_panelMap[] = {
 #define PANEL_COUNT ((int)(sizeof(g_panelMap) / sizeof(g_panelMap[0])))
 
 /* ---------------- Flash 與 SPI 參數 ---------------- */
-// MX25L 系列 3-byte Address QSPI 讀取指令 (1-1-4 mode: 指令(1)+地址(3)+Dummy(1))
-#define CMD_QUAD_READ_6B    0x6B
+#define CMD_READ_DATA       0x03    // Single SPI 讀取指令 (用於 Checksum 精確回讀)
+#define CMD_QUAD_READ_6B    0x6B    // QSPI 1-1-4 快速讀取指令 (用於大量資料快速讀取)
 // 預設讀取大小 1036x660: 4621932 + 4(checkSUM) = 4621936
 #define DEFAULT_FLASH_SIZE  4621936
 #define CHUNK_SIZE          32768   // 每次讀取 32KB
@@ -456,7 +456,7 @@ static void CopyFile(const char *src, const char *dst)
 }
 
 /* ======================================================================
-   單片完整讀取流程 (QSPI 讀取 + Checksum 比對)
+   單片完整讀取流程 (Single SPI 讀取 + Checksum 比對)
    回傳 0 = 成功, 1 = 失敗
 ====================================================================== */
 static int ProcessReadPanel(int panelIdx, const char *outFilename,
@@ -523,12 +523,12 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
     FT_SetLatencyTimer(ftHandle, 2);
     FT_SetUSBParameters(ftHandle, 65536, 65536);
 
-    /* 1. 初始化 QSPI (Quad SPI, CLK_DIV_4) */
-    ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_QUAD, CLK_DIV_4,
+    /* 1. 初始化 QSPI (Quad SPI, CLK_DIV_8) 快速讀取資料本體 */
+    ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_QUAD, CLK_DIV_8,
                                          CLK_IDLE_LOW, CLK_LEADING, 0x01);
     if (ft4222Status != FT4222_OK)
     {
-        LogMsg(m->name, "[錯誤] SPI Master 初始化失敗 (code=%d)\n", ft4222Status);
+        LogMsg(m->name, "[錯誤] QSPI Master 初始化失敗 (code=%d)\n", ft4222Status);
         free(read_buf);
         fclose(fp);
         FT_Close(ftHandle);
@@ -537,19 +537,17 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
 
     FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_LOW);
 
-    /* 2. 核心讀取迴圈 */
+    /* 2. 核心讀取迴圈 (QSPI 快速讀取純資料區段) */
     int read_ok = 1;
     uint8_t write_buf[5];
+    uint32_t dataSize = (doChecksum && flashSize >= 4) ? (flashSize - 4) : flashSize;
 
-    for (uint32_t addr = 0; addr < flashSize; addr += CHUNK_SIZE)
+    for (uint32_t addr = 0; addr < dataSize; addr += CHUNK_SIZE)
     {
         uint16 readLen = (uint16)CHUNK_SIZE;
-        uint8_t final_FLAG = 0;
-
-        if (addr + CHUNK_SIZE >= flashSize)
+        if (addr + CHUNK_SIZE > dataSize)
         {
-            readLen = (uint16)(flashSize - addr);
-            final_FLAG = 1;
+            readLen = (uint16)(dataSize - addr);
         }
 
         write_buf[0] = CMD_QUAD_READ_6B;
@@ -575,75 +573,32 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
             break;
         }
 
-        /* 計算 Checksum 與解析尾端 Checksum_RD */
-        if (doChecksum && flashSize >= 4)
-        {
-            for (uint32_t i = 0; i < szTransferred; i++)
-            {
-                if (!final_FLAG)
-                {
-                    checksum32 += read_buf[i];
-                }
-                else
-                {
-                    if (i < szTransferred - 4)
-                    {
-                        checksum32 += read_buf[i];
-                    }
-                    else if (i == szTransferred - 4)
-                    {
-                        checksum32_RD |= ((uint32_t)read_buf[i] << 24);
-                    }
-                    else if (i == szTransferred - 3)
-                    {
-                        checksum32_RD |= ((uint32_t)read_buf[i] << 16);
-                    }
-                    else if (i == szTransferred - 2)
-                    {
-                        checksum32_RD |= ((uint32_t)read_buf[i] << 8);
-                    }
-                    else if (i == szTransferred - 1)
-                    {
-                        checksum32_RD |= (uint32_t)read_buf[i];
-                    }
-                }
-            }
+        /* 累加資料區 Checksum 並寫入輸出檔案 */
+        for (uint32_t i = 0; i < szTransferred; i++)
+            checksum32 += read_buf[i];
+        fwrite(read_buf, 1, szTransferred, fp);
 
-            if (final_FLAG)
-                fwrite(read_buf, 1, szTransferred - 4, fp);
-            else
-                fwrite(read_buf, 1, szTransferred, fp);
-        }
-        else
+        if ((addr % (512 * 1024)) == 0 || (addr + szTransferred >= dataSize))
         {
-            for (uint32_t i = 0; i < szTransferred; i++)
-                checksum32 += read_buf[i];
-            fwrite(read_buf, 1, szTransferred, fp);
-        }
-
-        if ((addr % (512 * 1024)) == 0 || final_FLAG)
-        {
-            float progress = (float)(addr + szTransferred) / flashSize * 100.0f;
+            float progress = (float)(addr + szTransferred) / dataSize * 100.0f;
             if (progress > 100.0f) progress = 100.0f;
-            LogMsg(m->name, "讀取進度: %5.1f%% [Addr: 0x%06X]\n", progress, addr);
+            LogMsg(m->name, "QSPI 讀取進度: %5.1f%% [Addr: 0x%06X]\n", progress, addr);
         }
     }
 
     /* 釋放 QSPI 模式 */
     FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
 
-    uint32_t single_RD = 0;
-    bool hasSingleRD = false;
+    /* 3. 讀取 Checksum：僅保留 Single SPI (CMD 0x03, 時脈 CLK_DIV_8) 回讀尾端 4 bytes */
     if (read_ok && doChecksum && flashSize >= 4)
     {
-        /* 以 Single SPI (CMD 0x03) 二度回讀尾端 4 bytes Checksum 驗證 */
         FT4222_STATUS st2 = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
                                                   CLK_IDLE_LOW, CLK_LEADING, 0x01);
         if (st2 == FT4222_OK)
         {
             uint32_t tail_addr = flashSize - 4;
             uint8_t read_cmd[4] = {
-                0x03, // CMD_READ_DATA
+                CMD_READ_DATA, // 0x03
                 (uint8_t)((tail_addr >> 16) & 0xFF),
                 (uint8_t)((tail_addr >> 8) & 0xFF),
                 (uint8_t)(tail_addr & 0xFF)
@@ -654,16 +609,19 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
             FT4222_SPIMaster_SingleRead(ftHandle, tail_buf, 4, &sz16, TRUE);
             if (sz16 == 4)
             {
-                single_RD = ((uint32_t)tail_buf[0] << 24) |
-                            ((uint32_t)tail_buf[1] << 16) |
-                            ((uint32_t)tail_buf[2] << 8)  |
-                            ((uint32_t)tail_buf[3]);
-                hasSingleRD = true;
+                checksum32_RD = ((uint32_t)tail_buf[0] << 24) |
+                                ((uint32_t)tail_buf[1] << 16) |
+                                ((uint32_t)tail_buf[2] << 8)  |
+                                ((uint32_t)tail_buf[3]);
             }
         }
+        else
+        {
+            LogMsg(m->name, "[警告] Single SPI 初始化失敗 (code=%d), 無法讀取尾端 Checksum\n", st2);
+        }
+        FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
     }
 
-    FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
     free(read_buf);
     fclose(fp);
     FT4222_UnInitialize(ftHandle);
@@ -682,7 +640,7 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
     bool ck_match = true;
     if (doChecksum && flashSize >= 4)
     {
-        ck_match = (checksum32 == checksum32_RD || (hasSingleRD && checksum32 == single_RD));
+        ck_match = (checksum32 == checksum32_RD);
     }
 
     bool pass = read_ok;
@@ -691,23 +649,20 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
 
     LogMsg(m->name, "---------------- 總結 ----------------\n");
     LogMsg(m->name, "輸出檔案     : %s\n", outFilename);
-    LogMsg(m->name, "寫入檔案大小 : %u Bytes\n", (doChecksum && flashSize >= 4) ? (flashSize - 4) : flashSize);
+    LogMsg(m->name, "寫入檔案大小 : %u Bytes\n", dataSize);
     LogMsg(m->name, "讀取耗時     : %.3f 秒\n", totalSec);
     LogMsg(m->name, "平均速度     : %.2f KB/s\n", (flashSize / 1024.0) / (totalSec > 0 ? totalSec : 1));
-    LogMsg(m->name, "計算 Checksum: 0x%08X\n", checksum32);
+    LogMsg(m->name, "計算 Checksum: 0x%08X (QSPI 資料累加)\n", checksum32);
     if (doChecksum && flashSize >= 4)
     {
-        if (hasSingleRD)
-            LogMsg(m->name, "回讀 Checksum: 0x%08X (Single SPI 驗證: 0x%08X %s)\n",
-                   checksum32_RD, single_RD, (single_RD == checksum32 ? "OK" : "MISMATCH"));
-        else
-            LogMsg(m->name, "回讀 Checksum: 0x%08X\n", checksum32_RD);
+        LogMsg(m->name, "回讀 Checksum: 0x%08X (Single SPI 0x03 驗證: %s)\n",
+               checksum32_RD, (checksum32 == checksum32_RD ? "OK" : "MISMATCH"));
     }
 
     if (pass)
     {
         if (doChecksum && flashSize >= 4 && !ck_match)
-            LogMsg(m->name, "讀取狀態     : [ PASS ] (提示: 尾端 Checksum 差異但檔案讀取成功)\n");
+            LogMsg(m->name, "讀取狀態     : [ PASS ] (提示: Checksum 不相符，但讀取傳輸成功)\n");
         else
             LogMsg(m->name, "讀取狀態     : [ PASS ]\n");
         LogMsg(m->name, "--------------------------------------\n");
