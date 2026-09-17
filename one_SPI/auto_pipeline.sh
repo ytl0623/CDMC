@@ -15,16 +15,6 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-# 自動補足執行權限
-if [ -f "$CONVERT_BIN" ] && [ ! -x "$CONVERT_BIN" ]; then
-    chmod +x "$CONVERT_BIN" 2>/dev/null || true
-fi
-
-if [ ! -x "$CONVERT_BIN" ]; then
-    echo "${LOG_PREFIX} [錯誤] 找不到轉檔程式或無執行權限: $CONVERT_BIN"
-    exit 1
-fi
-
 WIDTH=$(awk -F',' '/^panel_width/{print $2}' "$CONFIG_FILE" | tr -d ' \r\n\t')
 HEIGHT=$(awk -F',' '/^panel_height/{print $2}' "$CONFIG_FILE" | tr -d ' \r\n\t')
 echo "${LOG_PREFIX} 偵測到面板目標解析度: ${WIDTH} x ${HEIGHT}"
@@ -71,10 +61,9 @@ fi
 echo "${LOG_PREFIX} 更新 config.csv 的 demura_bmp_folder_path -> $TARGET_DIR"
 sed -i "s|^demura_bmp_folder_path,[^,]*|demura_bmp_folder_path,${TARGET_DIR}|" "$CONFIG_FILE"
 
-# 4. 重新啟動主程式服務
+# 4. 啟動 run_demo.sh
 cd "$DEMO_DIR"
-chmod +x ./run_demo.sh 2>/dev/null || true
-echo "${LOG_PREFIX} 重新啟動主程式 ./run_demo.sh ..."
+echo "${LOG_PREFIX} 啟動 ./run_demo.sh ..."
 ./run_demo.sh &
 
 echo "${LOG_PREFIX} === 自動化校正流程已成功完成並啟動主程式 ==="
