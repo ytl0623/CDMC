@@ -8,6 +8,26 @@ CONVERT_BIN="${CDMC_DIR}/bin_to_demura_bmp"
 
 LOG_PREFIX="[AutoPipeline $(date +'%T')]"
 
+PIPELINE_SUCCESS=0
+
+# 若中途出錯退出，確保重啟 run_demo.sh 恢復畫面作為防呆兜底
+cleanup_on_exit() {
+    local exit_code=$?
+    trap - EXIT  # 解除 trap，防止重複執行
+    if [ "$PIPELINE_SUCCESS" -ne 1 ]; then
+        echo "${LOG_PREFIX} [警告] Pipeline 執行過程異常終止 (退出碼: ${exit_code})"
+        # 若 GPU 主程式未在運行（如先前已被關閉），重啟 run_demo.sh 兜底恢復畫面
+        if ! pgrep -x "X11_GPU_cal_DP_module" > /dev/null; then
+            echo "${LOG_PREFIX} [防呆機制] 偵測到 X11_GPU_cal_DP_module 未運行，正在重啟 run_demo.sh 恢復畫面..."
+            cd "$DEMO_DIR"
+            ./run_demo.sh &
+        fi
+        [ "$exit_code" -eq 0 ] && exit_code=1
+        exit "$exit_code"
+    fi
+}
+trap cleanup_on_exit EXIT
+
 echo "${LOG_PREFIX} === 啟動跨目錄自動化校正流程 ==="
 
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -66,4 +86,5 @@ cd "$DEMO_DIR"
 echo "${LOG_PREFIX} 啟動 ./run_demo.sh ..."
 ./run_demo.sh &
 
+PIPELINE_SUCCESS=1
 echo "${LOG_PREFIX} === 自動化校正流程已成功完成並啟動主程式 ==="
