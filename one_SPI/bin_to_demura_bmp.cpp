@@ -28,9 +28,11 @@ static const int DEFAULT_COLS = 1036;
 static const int INDEX_BITS   = 14;
 static const int RULE_ROWS    = 16384;
 static const int RULE_COLS    = 21; // 7 lv * 3 dst (R, G, B)
+static const int MAX_CHANNELS = 4;  // R, G, B, W
+static const int NUM_LEVELS   = 7;
 
-static const int LEVELS[7] = { 24, 32, 64, 96, 128, 192, 224 };
-static const char CH_NAMES[4] = { 'B', 'G', 'R', 'W' };
+static const int LEVELS[NUM_LEVELS] = { 24, 32, 64, 96, 128, 192, 224 };
+static const char CH_NAMES[MAX_CHANNELS] = { 'R', 'G', 'B', 'W' };
 
 #pragma pack(push, 1)
 struct BMPFileHeader {
@@ -85,45 +87,6 @@ static bool WriteBMP24(const std::string& path, int width, int height, const uin
     return true;
 }
 
-struct GammaLut {
-    float fwd[8193];
-    float invLut[4097];
-    float g = 2.2f, inv = 1.0f / 2.2f;
-
-    void Init() {
-        for (int i = 0; i <= 8192; ++i)
-            fwd[i] = std::pow((1024.0f * i / 8192.0f) / 255.0f, g);
-        for (int i = 0; i <= 4096; ++i) {
-            float t = (float)i / 4096.0f;
-            invLut[i] = 255.0f * std::pow(64.0f * t * t, inv);
-        }
-    }
-
-    inline float Fwd(float v) const {
-        if (v <= 0.0f) return 0.0f;
-        if (v >= 1024.0f) return std::pow(v / 255.0f, g);
-        float x = v * (8192.0f / 1024.0f);
-        int i = (int)x;
-        return fwd[i] + (fwd[i + 1] - fwd[i]) * (x - i);
-    }
-
-    inline float Inv(float L) const {
-        if (L <= 0.0f) return 0.0f;
-        if (L >= 64.0f) return 255.0f * std::pow(L, inv);
-        float x = std::sqrt(L / 64.0f) * 4096.0f;
-        int i = (int)x;
-        return invLut[i] + (invLut[i + 1] - invLut[i]) * (x - i);
-    }
-
-    inline uint8_t Add3(float a, float b, float c) const {
-        float L = Fwd(a) + Fwd(b) + Fwd(c);
-        float v = Inv(L);
-        if (v <= 0.0f) return 0;
-        if (v >= 255.0f) return 255;
-        return (uint8_t)v;
-    }
-};
-
 static inline void Unpack14(const uint8_t* raw, size_t count, std::vector<uint16_t>& out) {
     out.resize(count);
     size_t nBlocks = count / 4;
@@ -138,99 +101,166 @@ static inline void Unpack14(const uint8_t* raw, size_t count, std::vector<uint16
 }
 
 struct PanelMaps {
-    std::vector<uint8_t> maps[4][7]; // [channel: B, G, R, W][level: 0..6], each size = 660 * 1036 * 3
+    std::vector<uint8_t> maps[MAX_CHANNELS][NUM_LEVELS]; // [0=R, 1=G, 2=B, 3=W][0..6], each size = rows * cols * 3
+    int rows{ DEFAULT_ROWS };
+    int cols{ DEFAULT_COLS };
 };
 
-static bool ParseBin(const std::string& binPath, PanelMaps& pm, const GammaLut& gl) {
+// 光學獨立計算 W 白色補償圖:
+// 參考 C# CDMC_Lib.cs ComputeCompLvW 與 GetCompGLWMinus 原理:
+// 在線性亮度 (Luminance) 空間累加 R, G, B 三原色貢獻，再經由反 Gamma 轉回灰階 (四捨五入):
+// L_d = (R_d / 255)^g + (G_d / 255)^g + (B_d / 255)^g
+// W_d = round( 255 * (L_d)^(1/g) )，固定 gamma = 2.2
+static void SynthesizeWhiteMaps(PanelMaps& pm) {
+    const float gamma = 2.2f;
+    const float invGamma = 1.0f / 2.2f;
+
+    // 建立 256 個灰階的 Gamma 正向查找表
+    float fwd[256];
+    for (int i = 0; i < 256; ++i) {
+        fwd[i] = std::pow(static_cast<float>(i) / 255.0f, gamma);
+    }
+
+    int npix = pm.rows * pm.cols;
+
+    for (int lv = 0; lv < NUM_LEVELS; ++lv) {
+        pm.maps[3][lv].resize(static_cast<size_t>(npix) * 3);
+        uint8_t* outW = pm.maps[3][lv].data();
+        const uint8_t* inR = pm.maps[0][lv].data();
+        const uint8_t* inG = pm.maps[1][lv].data();
+        const uint8_t* inB = pm.maps[2][lv].data();
+
+        for (int p = 0; p < npix; ++p) {
+            size_t o = static_cast<size_t>(p) * 3;
+            // 24bpp BMP 順序為 [0]=B, [1]=G, [2]=R
+            for (int c = 0; c < 3; ++c) {
+                float lum = fwd[inR[o + c]] + fwd[inG[o + c]] + fwd[inB[o + c]];
+                float val = 255.0f * std::pow(lum, invGamma);
+                if (val <= 0.0f) {
+                    outW[o + c] = 0;
+                } else if (val >= 255.0f) {
+                    outW[o + c] = 255;
+                } else {
+                    outW[o + c] = static_cast<uint8_t>(val + 0.5f); // 四捨五入
+                }
+            }
+        }
+    }
+}
+
+static bool ParseBin(const std::string& binPath, PanelMaps& pm, int rows = DEFAULT_ROWS, int cols = DEFAULT_COLS) {
     std::ifstream ifs(binPath, std::ios::binary);
-    if (!ifs) return false;
+    if (!ifs) {
+        std::cerr << "[ERROR] Cannot open BIN file: " << binPath << "\n";
+        return false;
+    }
 
-    std::vector<uint8_t> data(4621932);
-    if (!ifs.read(reinterpret_cast<char*>(data.data()), 4621932)) return false;
+    ifs.seekg(0, std::ios::end);
+    size_t fileSize = static_cast<size_t>(ifs.tellg());
+    ifs.seekg(0, std::ios::beg);
 
-    int npix = DEFAULT_ROWS * DEFAULT_COLS;
-    size_t idxBytes = (npix * INDEX_BITS + 7) / 8; // 1196580
-    size_t ruleBytes = RULE_ROWS * RULE_COLS;       // 344064
+    int npix = rows * cols;
+    size_t idxBytes = (static_cast<size_t>(npix) * INDEX_BITS + 7) / 8; // 1196580
+    size_t ruleBytes = static_cast<size_t>(RULE_ROWS) * RULE_COLS;      // 344064
+    size_t expectedSize = 3 * idxBytes + 3 * ruleBytes;                 // 4621932
 
+    if (fileSize < expectedSize) {
+        std::cerr << "[ERROR] File size (" << fileSize << " bytes) is smaller than required "
+                  << expectedSize << " bytes: " << binPath << "\n";
+        return false;
+    }
+
+    std::vector<uint8_t> data(expectedSize);
+    if (!ifs.read(reinterpret_cast<char*>(data.data()), expectedSize)) {
+        std::cerr << "[ERROR] Failed to read " << expectedSize << " bytes from " << binPath << "\n";
+        return false;
+    }
+
+    // Section 0: R_Index, Section 1: G_Index, Section 2: B_Index
     std::vector<uint16_t> indices[3];
     size_t off = 0;
-    for (int s = 0; s < 3; ++s, off += idxBytes)
+    for (int s = 0; s < 3; ++s, off += idxBytes) {
         Unpack14(data.data() + off, npix, indices[s]);
+    }
 
+    // Section 3: R_Rule, Section 4: G_Rule, Section 5: B_Rule
     const uint8_t* rules[3];
-    for (int s = 0; s < 3; ++s, off += ruleBytes)
+    for (int s = 0; s < 3; ++s, off += ruleBytes) {
         rules[s] = data.data() + off;
+    }
 
-    // Allocate 28 maps
-    for (int ch = 0; ch < 4; ++ch)
-        for (int lv = 0; lv < 7; ++lv)
-            pm.maps[ch][lv].resize(npix * 3);
+    pm.rows = rows;
+    pm.cols = cols;
 
-    int chSrcMap[3] = { 2, 1, 0 }; // B from src 2, G from src 1, R from src 0
+    // Allocate 28 maps (4 channels x 7 levels)
+    for (int ch = 0; ch < MAX_CHANNELS; ++ch) {
+        for (int lv = 0; lv < NUM_LEVELS; ++lv) {
+            pm.maps[ch][lv].resize(static_cast<size_t>(npix) * 3);
+        }
+    }
 
-    for (int lv = 0; lv < 7; ++lv) {
-        // Single channels: B, G, R
+    // Reconstruct RGB compensation maps
+    // chIdx 0 ('R') uses s = 0 (indices[0], rules[0])
+    // chIdx 1 ('G') uses s = 1 (indices[1], rules[1])
+    // chIdx 2 ('B') uses s = 2 (indices[2], rules[2])
+    for (int lv = 0; lv < NUM_LEVELS; ++lv) {
         for (int chIdx = 0; chIdx < 3; ++chIdx) {
-            int s = chSrcMap[chIdx];
+            int s = chIdx;
             uint8_t* out = pm.maps[chIdx][lv].data();
             const uint16_t* idx = indices[s].data();
             const uint8_t* rule = rules[s];
 
             for (int p = 0; p < npix; ++p) {
-                const uint8_t* row = rule + (size_t)idx[p] * RULE_COLS + lv * 3;
+                uint16_t clusterId = idx[p];
+                if (clusterId >= RULE_ROWS) clusterId = RULE_ROWS - 1; // safety clamp
+                const uint8_t* row = rule + static_cast<size_t>(clusterId) * RULE_COLS + lv * 3;
+                // row[0]=R, row[1]=G, row[2]=B compensation value
+                // In standard 24bpp BMP row: byte 0 is B, byte 1 is G, byte 2 is R
                 out[p * 3 + 0] = row[2]; // B
                 out[p * 3 + 1] = row[1]; // G
                 out[p * 3 + 2] = row[0]; // R
             }
         }
+    }
 
-        // White W (chIdx = 3)
-        uint8_t* outW = pm.maps[3][lv].data();
-        const uint16_t* idxR = indices[0].data();
-        const uint16_t* idxG = indices[1].data();
-        const uint16_t* idxB = indices[2].data();
+    // 光學獨立計算 W 白色補償圖 (預設固定生成)
+    SynthesizeWhiteMaps(pm);
 
-        for (int p = 0; p < npix; ++p) {
-            const uint8_t* rRow = rules[0] + (size_t)idxR[p] * RULE_COLS + lv * 3;
-            const uint8_t* gRow = rules[1] + (size_t)idxG[p] * RULE_COLS + lv * 3;
-            const uint8_t* bRow = rules[2] + (size_t)idxB[p] * RULE_COLS + lv * 3;
+    return true;
+}
 
-            outW[p * 3 + 0] = gl.Add3(rRow[2], gRow[2], bRow[2]); // B
-            outW[p * 3 + 1] = gl.Add3(rRow[1], gRow[1], bRow[1]); // G
-            outW[p * 3 + 2] = gl.Add3(rRow[0], gRow[0], bRow[0]); // R
+static bool SaveBMPs(const std::string& outDir, const PanelMaps& pm) {
+    EnsureDir(outDir);
+    for (int ch = 0; ch < MAX_CHANNELS; ++ch) {
+        for (int lv = 0; lv < NUM_LEVELS; ++lv) {
+            std::string filename = outDir + "/" + CH_NAMES[ch] + std::to_string(LEVELS[lv]) + ".bmp";
+            if (!WriteBMP24(filename, pm.cols, pm.rows, pm.maps[ch][lv].data())) {
+                std::cerr << "[ERROR] Failed to write BMP: " << filename << "\n";
+                return false;
+            }
         }
     }
     return true;
 }
 
-static void Save28BMPs(const std::string& outDir, const PanelMaps& pm) {
-    EnsureDir(outDir);
-    for (int ch = 0; ch < 4; ++ch) {
-        for (int lv = 0; lv < 7; ++lv) {
-            std::string filename = outDir + "/" + CH_NAMES[ch] + std::to_string(LEVELS[lv]) + ".bmp";
-            WriteBMP24(filename, DEFAULT_COLS, DEFAULT_ROWS, pm.maps[ch][lv].data());
-        }
-    }
-}
-
-static void StitchAndSave(const std::string& outDir, const PanelMaps& left, const PanelMaps& right) {
+static bool StitchAndSave(const std::string& outDir, const PanelMaps& left, const PanelMaps& right) {
     EnsureDir(outDir);
     int outW = 1320, outH = 1036;
-    std::vector<uint8_t> combined(outW * outH * 3);
+    std::vector<uint8_t> combined(static_cast<size_t>(outW) * outH * 3);
 
-    for (int ch = 0; ch < 4; ++ch) {
-        for (int lv = 0; lv < 7; ++lv) {
+    for (int ch = 0; ch < MAX_CHANNELS; ++ch) {
+        for (int lv = 0; lv < NUM_LEVELS; ++lv) {
             const uint8_t* srcL = left.maps[ch][lv].data();
             const uint8_t* srcR = right.maps[ch][lv].data();
 
             for (int y = 0; y < outH; ++y) {
                 for (int x = 0; x < outW; ++x) {
-                    size_t dstIdx = ((size_t)y * outW + x) * 3;
+                    size_t dstIdx = (static_cast<size_t>(y) * outW + x) * 3;
                     if (x < 660) {
                         // 上面面板: 順時針旋轉 90° (src_x = y, src_y = 659 - x)
                         int sx = y;
                         int sy = 659 - x;
-                        size_t srcIdx = ((size_t)sy * DEFAULT_COLS + sx) * 3;
+                        size_t srcIdx = (static_cast<size_t>(sy) * left.cols + sx) * 3;
                         combined[dstIdx + 0] = srcL[srcIdx + 0];
                         combined[dstIdx + 1] = srcL[srcIdx + 1];
                         combined[dstIdx + 2] = srcL[srcIdx + 2];
@@ -239,7 +269,7 @@ static void StitchAndSave(const std::string& outDir, const PanelMaps& left, cons
                         int c = x - 660;
                         int sx = 1035 - y;
                         int sy = c;
-                        size_t srcIdx = ((size_t)sy * DEFAULT_COLS + sx) * 3;
+                        size_t srcIdx = (static_cast<size_t>(sy) * right.cols + sx) * 3;
                         combined[dstIdx + 0] = srcR[srcIdx + 0];
                         combined[dstIdx + 1] = srcR[srcIdx + 1];
                         combined[dstIdx + 2] = srcR[srcIdx + 2];
@@ -248,9 +278,13 @@ static void StitchAndSave(const std::string& outDir, const PanelMaps& left, cons
             }
 
             std::string filename = outDir + "/" + CH_NAMES[ch] + std::to_string(LEVELS[lv]) + ".bmp";
-            WriteBMP24(filename, outW, outH, combined.data());
+            if (!WriteBMP24(filename, outW, outH, combined.data())) {
+                std::cerr << "[ERROR] Failed to write BMP: " << filename << "\n";
+                return false;
+            }
         }
     }
+    return true;
 }
 
 int main(int argc, char* argv[]) {
@@ -262,19 +296,19 @@ int main(int argc, char* argv[]) {
     }
 
     std::string mode = argv[1];
-    GammaLut gl;
-    gl.Init();
 
     if (mode == "single") {
         std::string binPath = argv[2];
         std::string outDir = argv[3];
         PanelMaps pm;
-        if (!ParseBin(binPath, pm, gl)) {
+        if (!ParseBin(binPath, pm)) {
             std::cerr << "[ERROR] Failed to parse BIN: " << binPath << "\n";
             return 1;
         }
-        Save28BMPs(outDir, pm);
-        std::cout << "[OK] Generated 28 BMPs to " << outDir << "\n";
+        if (!SaveBMPs(outDir, pm)) {
+            return 1;
+        }
+        std::cout << "[OK] Generated 28 compensation BMPs (R, G, B, W) to " << outDir << "\n";
     } else if (mode == "dual") {
         if (argc < 7) {
             std::cerr << "[ERROR] Dual mode requires 5 path arguments.\n";
@@ -287,19 +321,19 @@ int main(int argc, char* argv[]) {
         std::string combinedDir = argv[6];
 
         PanelMaps leftMaps, rightMaps;
-        if (!ParseBin(leftBin, leftMaps, gl)) {
+        if (!ParseBin(leftBin, leftMaps)) {
             std::cerr << "[ERROR] Failed to parse Left BIN: " << leftBin << "\n";
             return 1;
         }
-        if (!ParseBin(rightBin, rightMaps, gl)) {
+        if (!ParseBin(rightBin, rightMaps)) {
             std::cerr << "[ERROR] Failed to parse Right BIN: " << rightBin << "\n";
             return 1;
         }
 
-        Save28BMPs(leftDir, leftMaps);
-        Save28BMPs(rightDir, rightMaps);
-        StitchAndSave(combinedDir, leftMaps, rightMaps);
-        std::cout << "[OK] 28 stitched 1320x1036 BMPs saved to " << combinedDir << "\n";
+        if (!SaveBMPs(leftDir, leftMaps)) return 1;
+        if (!SaveBMPs(rightDir, rightMaps)) return 1;
+        if (!StitchAndSave(combinedDir, leftMaps, rightMaps)) return 1;
+        std::cout << "[OK] 28 stitched 1320x1036 BMPs (R, G, B, W) saved to " << combinedDir << "\n";
     } else {
         std::cerr << "[ERROR] Unknown mode: " << mode << "\n";
         return 1;

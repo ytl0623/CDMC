@@ -32,3 +32,4 @@ TestResults.xml
 *.bin
 !test.bin
 *.pyc
+DMC_Example_7_level/
