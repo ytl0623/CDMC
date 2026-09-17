@@ -29,7 +29,7 @@ static const char*   MAIN_PY_PATH   = "/home/auo/Desktop/CDMC/one_SPI/main.py";
 static const char*   BMP_DIR        = "/home/auo/Desktop/CDMC/one_SPI/test";
 static const char*   CDMC_FIFO_PATH = "/tmp/cdmc_cmd";
 static const int     BMP_MIN        = 1;
-static const int     BMP_MAX        = 4;
+static const int     BMP_MAX        = 255; // 不再限制 1~4，支援所有有效測試圖片編號 (1~255)
 
 static const int     I2C_WRITE_TIMEOUT_SEC = 30;
 static const int     POLL_TIMEOUT_MS       = 1000;
@@ -598,7 +598,7 @@ static int run_show_bmp(uint8_t idx) {
     fprintf(stderr, "[BMP ] Request show BMP index=%d\n", (int)idx);
 
     if (idx < BMP_MIN || idx > BMP_MAX) {
-        fprintf(stderr, "[ERR ] 測試圖片只有 1-4.bmp，其餘報錯！(無效 index=%d)\n", (int)idx);
+        fprintf(stderr, "[ERR ] 測試圖片 index 無效: %d (有效範圍: %d ~ %d)\n", (int)idx, BMP_MIN, BMP_MAX);
         return -1;
     }
 
@@ -606,8 +606,16 @@ static int run_show_bmp(uint8_t idx) {
     std::snprintf(target, sizeof(target), "%s/%d.bmp", BMP_DIR, (int)idx);
 
     if (access(target, R_OK) != 0) {
-        fprintf(stderr, "[ERR ] 無法讀取 BMP 檔案: %s (測試圖片唯一路徑: %s)\n", target, BMP_DIR);
-        return -1;
+        // 若小寫 .bmp 不存在，嘗試大寫 .BMP
+        char target_upper[256];
+        std::snprintf(target_upper, sizeof(target_upper), "%s/%d.BMP", BMP_DIR, (int)idx);
+        if (access(target_upper, R_OK) == 0) {
+            std::strncpy(target, target_upper, sizeof(target) - 1);
+            target[sizeof(target) - 1] = '\0';
+        } else {
+            fprintf(stderr, "[ERR ] 無法讀取 BMP 檔案: %s (測試圖片唯一路徑: %s)\n", target, BMP_DIR);
+            return -1;
+        }
     }
 
     if (send_bmp_socket(target)) {
@@ -973,7 +981,7 @@ int main() {
             break;
         }
 
-        case CMD_SHOW_BMP: // 0x0A 顯示指定測試圖 (1-4)
+        case CMD_SHOW_BMP: // 0x0A 顯示指定測試圖 (N.bmp)
         {
             fprintf(stderr, "[ACT ] Show BMP index=%d\n", (int)val);
             int rc = run_show_bmp(val);

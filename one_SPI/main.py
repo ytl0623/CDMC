@@ -4,6 +4,7 @@ import os
 import struct
 import socket
 import threading
+import re
 
 DEFAULT_PORT = 18888
 SPECIAL_GRAYS = [24, 32, 64, 96, 128, 192, 224]
@@ -45,8 +46,42 @@ FD_PATTERN_MAP = {
     "GRAYRAMP_B0_T255": "GrayRamp_B0_T255.bmp",
 }
 
-VALID_TEST_NUMBERS = {1, 2, 3, 4}
-VALID_TEST_NAMES = {f"{i}.bmp" for i in VALID_TEST_NUMBERS}
+
+def get_test_files():
+    """
+    動態掃描 test 目錄下的所有 BMP 圖片。
+    若目錄中沒有任何 BMP 檔案，預設回傳 1.bmp ~ 4.bmp 供介面與測試使用。
+    """
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidate_dirs = [
+        TEST_DIR,
+        os.path.join(script_dir, "test"),
+    ]
+    seen = set()
+    files = []
+    for d in candidate_dirs:
+        if os.path.isdir(d):
+            try:
+                for f in os.listdir(d):
+                    if f.lower().endswith(".bmp") and f not in seen:
+                        seen.add(f)
+                        files.append(f)
+            except Exception:
+                pass
+
+    if files:
+        def natural_sort_key(s):
+            return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
+        files.sort(key=natural_sort_key)
+        return files
+
+    # 若目錄中無圖檔，預設回傳 1.bmp ~ 4.bmp
+    return [f"{i}.bmp" for i in range(1, 5)]
+
+
+# 測試圖片集合 (對齊 cdmc_daemon UART 1-byte val 協定規格: 1~255)
+VALID_TEST_NUMBERS = {i for i in range(1, 256)}
+VALID_TEST_NAMES = {f"{i}.bmp" for i in range(1, 256)}
 
 
 def load_bmp_as_photoimage(filepath):
@@ -149,7 +184,7 @@ def resolve_bmp_path(target):
     支援：
       1. gpio.py 中的 pattern 代號 (例如 W255, W63, W31, W10, W0, R255, G255, B255, GrayRamp 等)
       2. fd 目錄下的圖檔 (W255.bmp, W063.bmp, W031.bmp, W010.bmp, W000.bmp, GrayRamp_B0_T255.bmp 等)
-      3. test 目錄下的測試圖片 (1-4 或 1.bmp-4.bmp)
+      3. test 目錄下的測試圖片 (例如 1.bmp, 2.bmp, 5.bmp 或數字 1, 2, 5 等，不再限制 1-4)
       4. 任何自訂相對或絕對 BMP 檔案路徑
     """
     if target is None:
@@ -194,14 +229,20 @@ def resolve_bmp_path(target):
     if upper_name in FD_PATTERN_MAP:
         candidates_filenames.append(FD_PATTERN_MAP[upper_name])
 
-    # 檢查是否為 test 測試圖編號 (1-4)
-    if s.isdigit() and int(s) in VALID_TEST_NUMBERS:
+    # 檢查是否為 test 測試圖編號 (不再限制 1-4，任何整數皆支援)
+    if s.isdigit():
         candidates_filenames.append(f"{s}.bmp")
+        candidates_filenames.append(f"{s}.BMP")
 
     if clean_name.lower().endswith(".bmp"):
         candidates_filenames.append(clean_name)
+        if clean_name.endswith(".bmp"):
+            candidates_filenames.append(clean_name[:-4] + ".BMP")
+        elif clean_name.endswith(".BMP"):
+            candidates_filenames.append(clean_name[:-4] + ".bmp")
     else:
         candidates_filenames.append(f"{clean_name}.bmp")
+        candidates_filenames.append(f"{clean_name}.BMP")
         candidates_filenames.append(clean_name)
 
     # 3. 在各候選目錄中搜尋
@@ -428,6 +469,8 @@ class RGBFullscreenApp:
         self.root.bind("<bracketright>", lambda e: self.step_special_gray(1))  # ] 下一個
         self.root.bind("<p>", lambda e: self.step_fd_pattern(1))         # p 下一個 FD Pattern
         self.root.bind("<P>", lambda e: self.step_fd_pattern(-1))        # P 上一個 FD Pattern
+        self.root.bind("<t>", lambda e: self.step_test_image(1))         # t 下一個 Test 測試圖
+        self.root.bind("<T>", lambda e: self.step_test_image(-1))        # T 上一個 Test 測試圖
         self.root.bind("<c>", lambda e: self.show_pure_color())          # c 切回純色
         self.root.bind("<C>", lambda e: self.show_pure_color())          # C 切回純色
         self.root.bind("<m>", self.toggle_cursor)                        # m/M 切換滑鼠游標顯示/隱藏
@@ -459,7 +502,7 @@ class RGBFullscreenApp:
         # 頂部把手 (用於拖曳)
         self.drag_handle = tk.Label(
             self.control_frame,
-            text="RGB 控制 (按住拖曳 / Ctrl 開關 / [ ] 灰階 / M 滑鼠)",
+            text="RGB 控制 (按住拖曳 / Ctrl 開關 / [ ] 灰階 / P FD / T 測試圖 / M 滑鼠)",
             bg="#505050",
             fg="white",
             font=("Arial", 10, "bold"),
@@ -612,56 +655,26 @@ class RGBFullscreenApp:
             btn.pack(side=tk.LEFT, padx=1, expand=True, fill=tk.X)
             self.fd_buttons[p_name] = btn
 
-        # 測試圖檔快捷列 (支援 1.bmp ~ 4.bmp 與純色切回)
-        bmp_row = tk.Frame(self.body_frame, bg="#f0f0f0")
-        bmp_row.pack(fill=tk.X, pady=(2, 1))
+        # 測試圖檔快捷列 (支援 test 目錄下所有 BMP 圖片與純色切回)
+        self.bmp_row = tk.Frame(self.body_frame, bg="#f0f0f0")
+        self.bmp_row.pack(fill=tk.X, pady=(2, 1))
 
-        bmp_lbl = tk.Label(
-            bmp_row,
+        self.bmp_lbl = tk.Label(
+            self.bmp_row,
             text="Test:",
             font=("Arial", 9, "bold"),
             bg="#f0f0f0",
             width=4,
             anchor="w"
         )
-        bmp_lbl.pack(side=tk.LEFT)
+        self.bmp_lbl.pack(side=tk.LEFT)
 
-        bmp_container = tk.Frame(bmp_row, bg="#f0f0f0")
-        bmp_container.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.bmp_container = tk.Frame(self.bmp_row, bg="#f0f0f0")
+        self.bmp_container.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         self.test_buttons = {}
-        for b_idx in range(1, 5):
-            b_btn = tk.Button(
-                bmp_container,
-                text=f"{b_idx}.bmp",
-                font=("Arial", 8),
-                fg="#1a237e",
-                bg="#ffffff",
-                relief=tk.RAISED,
-                bd=1,
-                padx=2,
-                pady=1,
-                cursor="hand2",
-                command=lambda idx=b_idx: self.show_bmp(idx)
-            )
-            b_btn.pack(side=tk.LEFT, padx=1, expand=True, fill=tk.X)
-            self.test_buttons[b_idx] = b_btn
-
-        pure_btn = tk.Button(
-            bmp_container,
-            text="純色",
-            font=("Arial", 8, "bold"),
-            fg="#c2185b",
-            bg="#ffffff",
-            relief=tk.RAISED,
-            bd=1,
-            padx=2,
-            pady=1,
-            cursor="hand2",
-            command=self.show_pure_color
-        )
-        pure_btn.pack(side=tk.LEFT, padx=1, expand=True, fill=tk.X)
-        self.pure_button = pure_btn
+        self.pure_button = None
+        self.build_test_buttons()
 
         # 若指定隱藏面板
         if hide_panel:
@@ -670,6 +683,99 @@ class RGBFullscreenApp:
         # 初始化完成
         self._updating = False
         self.update_color()
+
+    def build_test_buttons(self):
+        """依據 test 目錄中的圖檔動態建立測試圖快捷按鈕"""
+        for w in self.bmp_container.winfo_children():
+            w.destroy()
+        self.test_buttons.clear()
+
+        test_files = get_test_files()
+        self.current_test_files = test_files
+
+        max_per_row = 8
+        total_items = len(test_files) + 1  # 包含純色按鈕
+
+        if total_items <= max_per_row:
+            for fname in test_files:
+                btn = tk.Button(
+                    self.bmp_container,
+                    text=fname,
+                    font=("Arial", 8),
+                    fg="#1a237e",
+                    bg="#ffffff",
+                    relief=tk.RAISED,
+                    bd=1,
+                    padx=2,
+                    pady=1,
+                    cursor="hand2",
+                    command=lambda f=fname: self.show_bmp(f)
+                )
+                btn.pack(side=tk.LEFT, padx=1, expand=True, fill=tk.X)
+                self.test_buttons[fname] = btn
+
+            pure_btn = tk.Button(
+                self.bmp_container,
+                text="純色",
+                font=("Arial", 8, "bold"),
+                fg="#c2185b",
+                bg="#ffffff",
+                relief=tk.RAISED,
+                bd=1,
+                padx=2,
+                pady=1,
+                cursor="hand2",
+                command=self.show_pure_color
+            )
+            pure_btn.pack(side=tk.LEFT, padx=1, expand=True, fill=tk.X)
+            self.pure_button = pure_btn
+        else:
+            for i, fname in enumerate(test_files):
+                r = i // max_per_row
+                c = i % max_per_row
+                btn = tk.Button(
+                    self.bmp_container,
+                    text=fname,
+                    font=("Arial", 8),
+                    fg="#1a237e",
+                    bg="#ffffff",
+                    relief=tk.RAISED,
+                    bd=1,
+                    padx=2,
+                    pady=1,
+                    cursor="hand2",
+                    command=lambda f=fname: self.show_bmp(f)
+                )
+                btn.grid(row=r, column=c, padx=1, pady=1, sticky="nsew")
+                self.bmp_container.columnconfigure(c, weight=1)
+                self.test_buttons[fname] = btn
+
+            pure_idx = len(test_files)
+            pr = pure_idx // max_per_row
+            pc = pure_idx % max_per_row
+            pure_btn = tk.Button(
+                self.bmp_container,
+                text="純色",
+                font=("Arial", 8, "bold"),
+                fg="#c2185b",
+                bg="#ffffff",
+                relief=tk.RAISED,
+                bd=1,
+                padx=2,
+                pady=1,
+                cursor="hand2",
+                command=self.show_pure_color
+            )
+            pure_btn.grid(row=pr, column=pc, padx=1, pady=1, sticky="nsew")
+            self.bmp_container.columnconfigure(pc, weight=1)
+            self.pure_button = pure_btn
+
+            extra_h = pr * 26
+            new_h = max(420, 420 + extra_h)
+            if new_h != self.panel_h:
+                self.panel_h = new_h
+                if self.is_panel_visible:
+                    self.control_frame.place(x=self.panel_x, y=self.panel_y, width=self.panel_w, height=self.panel_h)
 
     def on_drag_start(self, event):
         self.drag_start_x = event.x
@@ -821,6 +927,15 @@ class RGBFullscreenApp:
             if hasattr(self, "info_label"):
                 self.info_label.config(text=f"BMP: {fname} ({w}x{h})")
             print(f"[RGB_tool] 顯示 BMP 圖片: {path} ({w}x{h})")
+
+            # 若為 test 資料夾中的圖檔且尚未建立按鈕，動態重建按鈕
+            if hasattr(self, "test_buttons"):
+                test_keys_lower = {str(k).lower() for k in self.test_buttons.keys()}
+                if fname.lower() not in test_keys_lower:
+                    test_files = get_test_files()
+                    if any(f.lower() == fname.lower() for f in test_files):
+                        self.build_test_buttons()
+
             self.highlight_bmp_buttons(path, bmp_target)
             return True
         except Exception as e:
@@ -842,6 +957,24 @@ class RGBFullscreenApp:
         """切換至上一個或下一個 FD Pattern (參考 gpio.py 定義)"""
         self.current_fd_idx = (self.current_fd_idx + direction) % len(ALL_FD_PATTERNS)
         self.show_bmp(ALL_FD_PATTERNS[self.current_fd_idx])
+
+    def step_test_image(self, direction):
+        """切換至上一個或下一個 test 測試圖片"""
+        test_files = get_test_files()
+        if not test_files:
+            return
+        cur_idx = -1
+        if self.is_showing_bmp and self.current_bmp_path:
+            cur_base = os.path.basename(self.current_bmp_path).lower()
+            for i, f in enumerate(test_files):
+                if f.lower() == cur_base:
+                    cur_idx = i
+                    break
+        if cur_idx == -1:
+            next_idx = 0 if direction > 0 else len(test_files) - 1
+        else:
+            next_idx = (cur_idx + direction) % len(test_files)
+        self.show_bmp(test_files[next_idx])
 
     def highlight_bmp_buttons(self, path=None, bmp_target=None):
         """高亮目前顯示的 BMP 按鈕或純色按鈕"""
@@ -873,11 +1006,13 @@ class RGBFullscreenApp:
             else:
                 btn.config(bg="#ffffff", fg=fg_col, relief=tk.RAISED)
 
-        # 測試圖片按鈕 (1-4)
-        for idx, btn in self.test_buttons.items():
+        # 測試圖片按鈕 (支援 test 目錄下所有圖檔)
+        for fname, btn in self.test_buttons.items():
             matched = False
             if self.is_showing_bmp:
-                if target_str == str(idx) or base_name == f"{idx}.bmp":
+                fname_lower = str(fname).lower()
+                fname_no_ext = fname_lower[:-4] if fname_lower.endswith(".bmp") else fname_lower
+                if base_name == fname_lower or target_str == str(fname).upper() or target_str == fname_no_ext.upper():
                     matched = True
             if matched:
                 btn.config(bg="#1a237e", fg="#ffffff", relief=tk.SUNKEN)
