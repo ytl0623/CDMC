@@ -70,7 +70,7 @@ typedef struct {
 } PanelMap;
 
 static const PanelMap g_panelMap[] = {
-    { "1-2.1", "LEFT",  "/home/auo/Desktop/CDMC/one_SPI/gamma/0524.csv" },  /* 左上 USB */
+    { "1-2.1", "LEFT",  "/home/auo/Desktop/CDMC/one_SPI/gamma/0522.csv" },  /* 左上 USB */
     { "1-2.3", "RIGHT", "/home/auo/Desktop/CDMC/one_SPI/gamma/0523.csv" },  /* 右上 USB */
 };
 

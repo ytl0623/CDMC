@@ -562,8 +562,8 @@ static int ProcessWritePanel(int panelIdx, const char *binFilename, bool doVerif
     FT_SetLatencyTimer(ftHandle, 2);
     FT_SetUSBParameters(ftHandle, 4096, 4096);
 
-    /* 初始化 SPI Master (Single SPI, CLK_DIV_4) */
-    ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_4,
+    /* 初始化 SPI Master (Single SPI, CLK_DIV_8) */
+    ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
                                          CLK_IDLE_LOW, CLK_LEADING, 0x01);
     if (ft4222Status != FT4222_OK)
     {
@@ -759,7 +759,7 @@ static int ProcessWritePanel(int panelIdx, const char *binFilename, bool doVerif
             FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
 
             /* 切換回 Single SPI 讀取尾端 4-byte Checksum */
-            FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_4,
+            FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
                                   CLK_IDLE_LOW, CLK_LEADING, 0x01);
             uint32_t tail_addr = (uint32_t)file_size;
             uint8_t read_cmd[4] = {

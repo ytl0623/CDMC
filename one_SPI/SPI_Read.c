@@ -637,7 +637,7 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
     if (read_ok && doChecksum && flashSize >= 4)
     {
         /* 以 Single SPI (CMD 0x03) 二度回讀尾端 4 bytes Checksum 驗證 */
-        FT4222_STATUS st2 = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_4,
+        FT4222_STATUS st2 = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
                                                   CLK_IDLE_LOW, CLK_LEADING, 0x01);
         if (st2 == FT4222_OK)
         {
