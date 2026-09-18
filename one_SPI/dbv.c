@@ -5,8 +5,10 @@ gcc -Wall -O2 dbv.c -o dbv \
  *
  *   sudo ./dbv                 常駐監看旋鈕，變動時套用亮度
  *   sudo ./dbv --once          讀一次旋鈕、套用後離開
- *   sudo ./dbv --set 128       強制套用 val=128 後離開（不看旋鈕）
- *   sudo ./dbv --table         印出亮度對照表後離開
+ *   sudo ./dbv --set 1         強制套用第 1 段 (3A D2, 最亮) 後離開（不看旋鈕）
+ *   sudo ./dbv --set 6         強制套用第 6 段 (D6 05, 最暗) 後離開
+ *   sudo ./dbv --table         印出亮度檔位對照表後離開
+ *   sudo ./dbv --invert        反轉旋鈕方向
  *   sudo ./dbv --list          列出偵測到的 FT4222
  *   sudo ./dbv --panel 0       只控制第 0 片
  *   sudo ./dbv -v              顯示每次讀值（除錯用）
@@ -51,55 +53,40 @@ gcc -Wall -O2 dbv.c -o dbv \
 #define REG_EM_DATA1      0x29        /* 2962h */
 
 /* ==================================================================
- * EM width 亮度對照表（開機時由 BuildEmWideTable() 產生）
+ * EM width 亮度檔位設定表
  *
- *   val   0 ~ 206 : data0 固定 0xD6，data1 由 0x04 遞增到 0xD2
- *   val 207 ~ 255 : data1 固定 0xD2，data0 由 0xD6 遞減到 0xA7
+ *   1: 3A D2 (最亮)
+ *   2: D6 96
+ *   3: D6 70
+ *   4: D6 40
+ *   5: D6 10
+ *   6: D6 05 (最暗)
  *
- *   區段 A 共 207 階，對應 data1 的 207 個值 (0x04~0xD2)，1:1 不需內插。
- *   區段 B 共 49 階，但 data0 只有 48 個間隔 (0xD6~0xA7)，
- *   故用四捨五入內插，會有一組相鄰值重複，屬正常。
+ * 寫入方式：
+ *   write(0xFE, 0x62)
+ *   write(0x4E, data0)
+ *   write(0x4F, data1)
+ *   write(0x28, data0)
+ *   write(0x29, data1)
  *
- *   若實機轉向相反（轉到底反而變暗），在 BuildEmWideTable() 內
- *   把索引改成 KNOB_STEPS-1-v 即可整張反轉。
+ * 若為 12 段旋鈕或後續有擴充檔位，可直接在 g_levels[] 增加或修改。
  * ================================================================== */
-#define SEG_A_END         206
-#define A_DATA0           0xD6
-#define A_DATA1_MIN       0x04
-#define A_DATA1_MAX       0xD2
-
-#define SEG_B_START       207
-#define B_DATA1           0xD2
-#define B_DATA0_MAX       0xD6
-#define B_DATA0_MIN       0xA6
-
 typedef struct {
-    uint8_t  data0;      /* 寫入 2862h */
-    uint8_t  data1;      /* 寫入 2962h */
+    uint8_t     data0;      /* 寫入 2862h 及 4E62h */
+    uint8_t     data1;      /* 寫入 2962h 及 4F62h */
+    const char *desc;       /* 檔位說明 */
 } EmWideEntry;
 
-static EmWideEntry g_emWide[KNOB_STEPS];   /* 非 const，開機時產生 */
+static const EmWideEntry g_levels[] = {
+    { 0x3A, 0xD2, "最亮" },   /* 第 1 段 */
+    { 0xD6, 0x96, ""     },   /* 第 2 段 */
+    { 0xD6, 0x70, ""     },   /* 第 3 段 */
+    { 0xD6, 0x40, ""     },   /* 第 4 段 */
+    { 0xD6, 0x10, ""     },   /* 第 5 段 */
+    { 0xD6, 0x05, "最暗" },   /* 第 6 段 */
+};
 
-static void BuildEmWideTable(void)
-{
-    const int bSpan = (KNOB_STEPS - 1) - SEG_B_START;   /* 48 */
-    const int bDrop = B_DATA0_MAX - B_DATA0_MIN;        /* 47 */
-    int v;
-
-    /* ---- 區段 A：data0 固定，調 data1 ---- */
-    for (v = 0; v <= SEG_A_END; v++) {
-        g_emWide[v].data0 = A_DATA0;
-        g_emWide[v].data1 = (uint8_t)(A_DATA1_MIN + v);
-    }
-
-    /* ---- 區段 B：data1 固定，調 data0 ---- */
-    for (v = SEG_B_START; v < KNOB_STEPS; v++) {
-        int k = v - SEG_B_START;
-
-        g_emWide[v].data0 = (uint8_t)(B_DATA0_MAX - k*2);
-        g_emWide[v].data1 = B_DATA1;
-    }
-}
+#define LEVEL_COUNT ((int)(sizeof(g_levels) / sizeof(g_levels[0])))
 
 /* ================================================================== */
 /* 輪詢與防彈跳                                                        */
@@ -132,8 +119,9 @@ static int   g_panelCount = 0;
 static int   g_knobFd = -1;
 static volatile sig_atomic_t g_run = 1;
 
-static bool  g_verbose = false;
-static int   g_pollUs  = POLL_US;
+static bool  g_verbose    = false;
+static bool  g_knobInvert = false;
+static int   g_pollUs     = POLL_US;
 
 static void on_signal(int sig) { (void)sig; g_run = 0; }
 
@@ -208,6 +196,22 @@ static int KnobRead(void)
     }
 
     return (int)v;
+}
+
+/*
+ * 將旋鈕原始讀值 (raw) 轉換為檔位 (1-based: 1 ~ LEVEL_COUNT)。
+ *
+ * 規則：只有 1 ~ 6 檔有反應，其他段數 (7~12 或超出範圍) 一律回傳 0，不改變面板亮度。
+ */
+static int RawToLevel(int raw)
+{
+    if (raw >= 1 && raw <= LEVEL_COUNT) {
+        int idx = raw - 1;
+        return g_knobInvert ? (LEVEL_COUNT - idx) : (idx + 1);
+    }
+
+    /* 其他段數一律回傳 0 (不反應) */
+    return 0;
 }
 
 /* ================================================================== */
@@ -295,11 +299,11 @@ static int EnumerateChips(void)
         snprintf(g_panel[a].name, sizeof(g_panel[a].name), "PANEL%d", a);
         g_panel[a].h         = NULL;
         g_panel[a].failCount = 0;
-        g_panel[a].selected  = (keepCount == 0);
+        g_panel[a].selected  = (keepCount == 0 && g_panel[a].hasA);
 
         for (b = 0; b < keepCount; b++)
             if (keepBase[b] == g_panel[a].locBase)
-                g_panel[a].selected = keepSel[b];
+                g_panel[a].selected = keepSel[b] && g_panel[a].hasA;
     }
 
     return g_panelCount;
@@ -346,7 +350,8 @@ static int EnumerateChipsStable(void)
         fprintf(stderr, "[錯誤] 等待 %d ms 後仍找不到 FT4222"
                         "（請確認 USB 連接並以 sudo 執行）\n", ENUM_SETTLE_MS);
     else
-        fprintf(stderr, "[警告] 等待 %d ms 後仍有晶片 A interface 缺失\n",
+        fprintf(stderr, "[警告] 等待 %d ms 後仍有晶片 A interface 缺失"
+                        "（若已啟動 dbv.service 請先執行 sudo systemctl stop dbv.service）\n",
                 ENUM_SETTLE_MS);
     return n;
 }
@@ -505,7 +510,7 @@ static int PanelSetEmWide(Panel *p, const EmWideEntry *e)
     usleep(CMD_GAP_US);
 
     if (PanelWriteReg(p, REG_PWCK5EM_DATA0, e->data0) != 0)
-    return -1;
+        return -1;
     usleep(CMD_GAP_US);
 
     if (PanelWriteReg(p, REG_PWCK5EM_DATA1, e->data1) != 0)
@@ -524,26 +529,25 @@ static int PanelSetEmWide(Panel *p, const EmWideEntry *e)
 }
 
 /*
- * 對所有選取的面板套用某個旋鈕值的亮度。
- * val 0~255 直接對應 g_emWide[] 索引，不再做縮放。
+ * 對所有選取的面板套用指定檔位的亮度 (1-based: 1 ~ LEVEL_COUNT)。
  * 回傳成功的面板數量。
  */
-static int ApplyStep(int step)
+static int ApplyLevel(int level)
 {
     const EmWideEntry *e;
     int i, ok = 0, needReopen = 0;
 
-    if (step < 0)
-        step = 0;
-    else if (step >= KNOB_STEPS)
-        step = KNOB_STEPS - 1;
+    if (level < 1)
+        level = 1;
+    else if (level > LEVEL_COUNT)
+        level = LEVEL_COUNT;
 
-    e = &g_emWide[step];
+    e = &g_levels[level - 1];
 
     for (i = 0; i < g_panelCount; i++) {
         Panel *p = &g_panel[i];
 
-        if (!p->selected)
+        if (!p->selected || !p->hasA)
             continue;
 
         if (p->h == NULL) {
@@ -566,13 +570,19 @@ static int ApplyStep(int step)
     }
 
     if (ok > 0)
-        printf("val=%3d  →  2862h=0x%02X  2962h=0x%02X  [%d 片]\n",
-               step, e->data0, e->data1, ok);
+        printf("第 %d 檔  →  2862h=0x%02X  2962h=0x%02X%s%s  [%d 片]\n",
+               level, e->data0, e->data1,
+               e->desc[0] ? "  " : "", e->desc, ok);
 
     if (needReopen)
         ReopenAll();
 
     return ok;
+}
+
+static int ApplyStep(int step)
+{
+    return ApplyLevel(step);
 }
 
 /* ================================================================== */
@@ -582,19 +592,15 @@ static void DumpTable(void)
 {
     int i;
 
-    printf("\n=== EM width 亮度對照表 ===\n");
-    printf("寫入方式: 0xFE=0x62 → 0x28=data0 → 0x29=data1\n");
-    printf("val   0~%d : data0=0x%02X, data1 0x%02X→0x%02X\n",
-           SEG_A_END, A_DATA0, A_DATA1_MIN, A_DATA1_MAX);
-    printf("val %d~%d : data1=0x%02X, data0 0x%02X→0x%02X\n\n",
-           SEG_B_START, KNOB_STEPS - 1, B_DATA1, B_DATA0_MAX, B_DATA0_MIN);
+    printf("\n=== DBV 調光檔位對照表 ===\n");
+    printf("寫入方式: 0xFE=0x62 → 0x4E=data0 → 0x4F=data1 → 0x28=data0 → 0x29=data1\n\n");
+    printf("檔位   2862h(4E)  2962h(4F)  說明\n");
+    printf("----   ---------  ---------  ----\n");
 
-    printf("旋鈕 val   2862h   2962h\n");
-    printf("--------   -----   -----\n");
-
-    for (i = 0; i < KNOB_STEPS; i++)
-        printf("  %3d       0x%02X    0x%02X\n",
-               i, g_emWide[i].data0, g_emWide[i].data1);
+    for (i = 0; i < LEVEL_COUNT; i++) {
+        printf("  %2d      0x%02X       0x%02X     %s\n",
+               i + 1, g_levels[i].data0, g_levels[i].data1, g_levels[i].desc);
+    }
     printf("\n");
 }
 
@@ -608,17 +614,18 @@ static void Usage(const char *prog)
         "\n"
         "  (無參數)          常駐監看旋鈕，數值變動時套用亮度\n"
         "  --once            讀一次旋鈕、套用亮度後離開\n"
-        "  --set <0-%d>     強制套用指定旋鈕值後離開（不讀旋鈕）\n"
-        "  --table           印出亮度對照表後離開\n"
+        "  --set <1-%d>      強制套用指定檔位 (1~%d) 後離開（不讀旋鈕）\n"
+        "  --table           印出亮度檔位對照表後離開\n"
+        "  --invert          反轉旋鈕方向\n"
         "  --list            列出偵測到的 FT4222 後離開\n"
         "  --panel <N>       只控制第 N 片（可重複指定，預設全部）\n"
-        "  --interval <ms>   旋鈕取樣週期\n"
+        "  --interval <ms>   旋鈕取樣週期 (預設 60ms)\n"
         "  -v, --verbose     顯示旋鈕讀值與重試訊息\n"
         "  -h, --help        顯示本說明\n"
         "\n"
         "注意：本程式僅控制亮度，不做 reset、不送初始化表。\n"
         "      請先以 I2C_Write 完成面板初始化。\n",
-        prog, KNOB_STEPS - 1);
+        prog, LEVEL_COUNT, LEVEL_COUNT);
 }
 
 /* ================================================================== */
@@ -626,16 +633,14 @@ static void Usage(const char *prog)
 /* ================================================================== */
 int main(int argc, char *argv[])
 {
-    bool doList  = false;
-    bool doTable = false;
-    bool doOnce  = false;
-    int  setStep = -1;
-    bool selAll  = true;
+    bool doList   = false;
+    bool doTable  = false;
+    bool doOnce   = false;
+    int  setLevel = -1;
+    bool selAll   = true;
     bool wantPanel[MAX_PANELS];
     int  i;
     int  ret = EXIT_SUCCESS;
-
-    BuildEmWideTable();
 
     memset(wantPanel, 0, sizeof(wantPanel));
 
@@ -653,11 +658,13 @@ int main(int argc, char *argv[])
         } else if (!strcmp(a, "--once")) {
             doOnce = true;
         } else if (!strcmp(a, "--set") && i + 1 < argc) {
-            setStep = atoi(argv[++i]);
-            if (setStep < 0 || setStep >= KNOB_STEPS) {
-                fprintf(stderr, "[錯誤] --set 需為 0 ~ %d\n", KNOB_STEPS - 1);
+            setLevel = atoi(argv[++i]);
+            if (setLevel < 1 || setLevel > LEVEL_COUNT) {
+                fprintf(stderr, "[錯誤] --set 需為 1 ~ %d\n", LEVEL_COUNT);
                 return EXIT_FAILURE;
             }
+        } else if (!strcmp(a, "--invert")) {
+            g_knobInvert = true;
         } else if (!strcmp(a, "--panel") && i + 1 < argc) {
             int idx = atoi(argv[++i]);
             if (idx < 0 || idx >= MAX_PANELS) {
@@ -689,7 +696,7 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
 
     for (i = 0; i < g_panelCount; i++)
-        g_panel[i].selected = selAll ? true : wantPanel[i];
+        g_panel[i].selected = selAll ? g_panel[i].hasA : wantPanel[i];
 
     if (doList) {
         ListPanels();
@@ -705,8 +712,8 @@ int main(int argc, char *argv[])
     }
 
     /* ---------- --set：不讀旋鈕，直接套用 ---------- */
-    if (setStep >= 0) {
-        ret = (ApplyStep(setStep) > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (setLevel >= 1) {
+        ret = (ApplyLevel(setLevel) > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
         CloseAllPanels();
         return ret;
     }
@@ -731,7 +738,15 @@ int main(int argc, char *argv[])
             fprintf(stderr, "[錯誤] 無法讀到有效旋鈕值\n");
             ret = EXIT_FAILURE;
         } else {
-            ret = (ApplyStep(pos) > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+            int level = RawToLevel(pos);
+            if (level <= 0) {
+                printf("[旋鈕] raw=0x%02X (%d) 非 1~%d 檔，保持原亮度不變\n",
+                       pos, pos, LEVEL_COUNT);
+                ret = EXIT_SUCCESS;
+            } else {
+                printf("[旋鈕] raw=0x%02X (%d) -> 第 %d 檔\n", pos, pos, level);
+                ret = (ApplyLevel(level) > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
         }
 
         KnobDeinit();
@@ -747,41 +762,54 @@ int main(int argc, char *argv[])
            g_pollUs, STABLE_COUNT);
 
     {
-        int  applied = -1;   /* 已成功套用的值 */
-        int  candid  = -1;   /* 候選值 */
-        int  candCnt = 0;    /* 候選連續次數 */
-        bool firstOk = false;
+        int  appliedLevel = -1;   /* 已成功套用的檔位 */
+        int  candidLevel  = -1;   /* 候選檔位 */
+        int  candCnt      = 0;    /* 候選連續次數 */
+        bool firstOk      = false;
 
         while (g_run) {
-            int pos = KnobRead();
+            int raw = KnobRead();
 
-            if (pos < 0) {
+            if (raw < 0) {
                 /* 轉動中的暫態，重置候選計數，不當錯誤 */
-                candid  = -1;
-                candCnt = 0;
+                candidLevel = -1;
+                candCnt     = 0;
                 usleep(g_pollUs);
                 continue;
             }
 
-            if (pos == candid) {
+            int curLevel = RawToLevel(raw);
+
+            /* 若非 1~6 檔（例如 7~12 檔），不改變亮度，重置候選計數 */
+            if (curLevel <= 0) {
+                if (g_verbose && candidLevel != -1)
+                    printf("[旋鈕] raw=0x%02X (%3d) 忽略（非 1~%d 檔，保持目前亮度）\n",
+                           raw, raw, LEVEL_COUNT);
+                candidLevel = -1;
+                candCnt     = 0;
+                usleep(g_pollUs);
+                continue;
+            }
+
+            if (curLevel == candidLevel) {
                 if (candCnt < STABLE_COUNT)
                     candCnt++;
             } else {
-                candid  = pos;
-                candCnt = 1;
+                candidLevel = curLevel;
+                candCnt     = 1;
             }
 
             if (g_verbose)
-                printf("[旋鈕] raw=0x%02X  候選=%d  次數=%d  已套用=%d\n",
-                       pos, candid, candCnt, applied);
+                printf("[旋鈕] raw=0x%02X (%3d)  候選檔位=%d  次數=%d  已套用=%d\n",
+                       raw, raw, candidLevel, candCnt, appliedLevel);
 
             /* 穩定且與目前狀態不同 → 套用；開機第一次一律套用 */
-            if (candCnt >= STABLE_COUNT && (!firstOk || candid != applied)) {
-                if (ApplyStep(candid) > 0) {
-                    applied = candid;
-                    firstOk = true;
+            if (candCnt >= STABLE_COUNT && (!firstOk || candidLevel != appliedLevel)) {
+                if (ApplyLevel(candidLevel) > 0) {
+                    appliedLevel = candidLevel;
+                    firstOk      = true;
                 }
-                /* 失敗就不更新 applied，下個迴圈會自動重試 */
+                /* 失敗就不更新 appliedLevel，下個迴圈會自動重試 */
             }
 
             usleep(g_pollUs);

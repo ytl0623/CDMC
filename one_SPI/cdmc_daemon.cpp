@@ -43,7 +43,7 @@ static const uint8_t CMD_RESET          = 0x00;
 static const uint8_t CMD_UART_RECV      = 0x01;
 static const uint8_t CMD_SPI_WRITE      = 0x02;
 static const uint8_t CMD_DEMURA         = 0x04; // 01:on / 00:off
-static const uint8_t CMD_SHOW_COLOR_RGB = 0x46; // 接收 0x46 R_val, G_val, B_val (ACK B_val)
+static const uint8_t CMD_SHOW_COLOR_RGB = 0x46; // 接收 0x46 R_val, G_val, B_val (ACK 0x01 / FAIL 0xFF)
 
 static const uint8_t CMD_SHOW_BMP       = 0x0A;
 static const uint8_t CMD_ENTER_UPDATE   = 0x0B;
@@ -843,7 +843,7 @@ int main() {
             continue;
         }
 
-        // 指令 0x46: 接收 0x46 R_val, G_val, B_val (ACK B_val)
+        // 指令 0x46: 接收 0x46 R_val, G_val, B_val (ACK 0x01 / FAIL 0xFF)
         if (cmd == CMD_SHOW_COLOR_RGB) {
             uint8_t rgb[3];
             if (!read_full(g_fd, rgb, 3)) {
@@ -859,10 +859,11 @@ int main() {
             int rc = show_color(rVal, gVal, bVal, g_demura_enabled);
 
             delay_before_ack();
-            uint8_t out[2] = { CMD_SHOW_COLOR_RGB, (rc == 0) ? bVal : (uint8_t)0xFF };
+            uint8_t out[2] = { CMD_SHOW_COLOR_RGB, (rc == 0) ? (uint8_t)0x01 : (uint8_t)0xFF };
             write_full(g_fd, out, 2);
-            fprintf(stderr, "[%s] reply %02X %02X (ACK B_val=%d)\n",
-                    (rc == 0) ? "ACK " : "FAIL", out[0], out[1], (int)bVal);
+            fprintf(stderr, "[%s] reply %02X %02X (ACK result=%s)\n",
+                    (rc == 0) ? "ACK " : "FAIL", out[0], out[1],
+                    (rc == 0) ? "OK(01)" : "FAIL(FF)");
             continue;
         }
 
