@@ -19,11 +19,11 @@ WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
 Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
 
 ExecStartPre=/bin/sleep 1
-ExecStart=-/home/auo/Desktop/CDMC/one_SPI/I2C_Write
-#ExecStart=-/home/auo/Desktop/CDMC/one_SPI/I2C_Write fd # fix do_panel_init()
+#ExecStart=-/home/auo/Desktop/CDMC/one_SPI/I2C_Write
+ExecStart=-/home/auo/Desktop/CDMC/one_SPI/I2C_Write fd
 
-ExecStart=/bin/sleep 0.5
-ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
+#ExecStart=/bin/sleep 0.5
+#ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
 
 KillMode=process
 TimeoutStartSec=600
