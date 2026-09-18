@@ -580,6 +580,10 @@ static int ProcessWritePanel(int panelIdx, const char *binFilename, bool doVerif
     FT4222_SPIMaster_SingleRead(ftHandle, id_buf, 3, &sz, TRUE);
     LogMsg(m->name, "Flash JEDEC ID: %02X %02X %02X\n", id_buf[0], id_buf[1], id_buf[2]);
 
+    FT4222_SPIMaster_SingleWrite(ftHandle, &wren, 1, &sz, TRUE);
+    uint8_t cmd_wrsr2[2] = {0x31, (uint8_t)(0x02)}; // Write Status Register 2 0x31
+    FT4222_SPIMaster_SingleWrite(ftHandle, cmd_wrsr2, 2, &sz, TRUE);
+
     /* STEP 1: Chip Erase */
     LogMsg(m->name, "正在執行 Chip Erase (請稍候)...\n");
     struct timespec tEraseStart = TimeNow();

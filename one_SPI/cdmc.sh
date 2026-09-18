@@ -36,6 +36,10 @@ SERVICE_NAME="cdmc.service"
 I2C_SRC="I2C_Write.c"
 I2C_BIN="I2C_Write"
 
+# I2C Read
+I2C_READ_SRC="I2C_Read.c"
+I2C_READ_BIN="I2C_Read"
+
 # Gamma
 GAMMA_SRC="Gamma_Write.c"
 GAMMA_BIN="Gamma_Write"
@@ -100,6 +104,13 @@ echo "[5-1] Building ${GAMMA_BIN} ..."
 gcc -O2 -Wall -o "${GAMMA_BIN}" "${GAMMA_SRC}" \
     -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
 echo "      OK -> ${PROJ_DIR}/${GAMMA_BIN}"
+
+# I2C Read
+echo
+echo "[5-2] Building ${I2C_READ_BIN} ..."
+gcc -O2 -Wall -o "${I2C_READ_BIN}" "${I2C_READ_SRC}" \
+    -L. -lft4222 -lftd2xx -lpthread -lrt -ldl -Wl,-rpath,.
+echo "      OK -> ${PROJ_DIR}/${I2C_READ_BIN}"
 
 # Service
 echo

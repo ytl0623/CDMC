@@ -1,4 +1,7 @@
 #!/bin/bash
+
+# sudo ./auto_pipeline.sh
+
 set -e
 
 CDMC_DIR="/home/auo/Desktop/CDMC/one_SPI"
