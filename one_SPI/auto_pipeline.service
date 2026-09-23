@@ -10,6 +10,7 @@
 [Unit]
 Description=CDMC Auto Pipeline & Demura Display
 After=init.service
+Before=dbv.service
 Wants=init.service
 
 [Service]
@@ -20,10 +21,10 @@ WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
 Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
 
 ExecStartPre=/bin/sleep 0.5
-ExecStart=/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh
+ExecStart=-/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh
 
 KillMode=process
-TimeoutStartSec=600
+TimeoutStartSec=120
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=auto_pipeline

@@ -6,8 +6,8 @@
 
 [Unit]
 Description=DBV
-After=init.service
-Wants=init.service
+After=auto_pipeline.service
+Wants=auto_pipeline.service
 
 [Service]
 Type=simple

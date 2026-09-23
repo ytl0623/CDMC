@@ -7,9 +7,8 @@
 
 [Unit]
 Description=Panel Init
-After=systemd-udev-settle.service
-Wants=systemd-udev-settle.service
-Before=dbv.service cdmc.service auto_pipeline.service
+After=local-fs.target
+Before=auto_pipeline.service
 
 [Service]
 Type=oneshot
@@ -26,7 +25,7 @@ ExecStart=-/home/auo/Desktop/CDMC/one_SPI/I2C_Write fd
 #ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
 
 KillMode=process
-TimeoutStartSec=600
+TimeoutStartSec=30
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=init
