@@ -9,8 +9,9 @@
 
 [Unit]
 Description=CDMC Auto Pipeline & Demura Display
-Requires=init.service
-After=init.service
+After=init.service nvidia-drm-modeset.service rc-local.service
+Wants=init.service nvidia-drm-modeset.service
+Before=dbv.service
 
 [Service]
 Type=oneshot
@@ -20,9 +21,10 @@ WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
 Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
 
 ExecStartPre=/bin/sleep 0.5
-ExecStart=/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh
+ExecStart=-/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh
 
-TimeoutStartSec=600
+KillMode=process
+TimeoutStartSec=300
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=auto_pipeline
