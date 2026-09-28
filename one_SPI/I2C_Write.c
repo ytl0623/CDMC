@@ -718,6 +718,8 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
 
     printf("[%s] === 開始寫入 %s (%zu 列) ===\n", panelName, tableName, rows);
 
+    I2C_RandomWrite_1_Byte(ftHandle, slaveAddr, 0xFE, 0x42);
+    I2C_RandomWrite_1_Byte(ftHandle, slaveAddr, 0xA4, 0x22);
     for (i = 0; i < rows; i++)
     {
         const uint8_t *row = table[i];
@@ -801,7 +803,9 @@ static int SendInitTable(FT_HANDLE ftHandle, uint8 slaveAddr,
         if (g_cmdDelayUs > 0)
             usleep(g_cmdDelayUs);
     }
-
+    usleep(500000);
+    I2C_RandomWrite_1_Byte(ftHandle, slaveAddr, 0xFE, 0x42);
+    I2C_RandomWrite_1_Byte(ftHandle, slaveAddr, 0xA4, 0x20);
     struct timespec tEnd = TimeNow();
     double totalSec = TimeDiffSec(tStart, tEnd);
     double totalMs  = TimeDiffMs(tStart, tEnd);
@@ -1110,7 +1114,7 @@ static void Usage(const char *prog)
 int main(int argc, char *argv[])
 {
     struct timespec tStartMain = TimeNow();
-    Mode        mode      = PBI;
+    Mode        mode      = FD;
     bool        doList    = false;
     bool        selectAll = true;
     bool        selected[PANEL_COUNT];

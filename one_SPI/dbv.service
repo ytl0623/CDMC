@@ -6,8 +6,9 @@
 
 [Unit]
 Description=DBV
-After=init.service
-Wants=init.service
+Requires=auto_pipeline.service
+After=auto_pipeline.service
+PartOf=auto_pipeline.service
 
 [Service]
 Type=simple
@@ -15,7 +16,6 @@ User=root
 WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI
 Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
 
-ExecStartPre=/bin/sleep 0.5
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/dbv
 
 Restart=on-failure

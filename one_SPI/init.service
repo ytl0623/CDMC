@@ -6,10 +6,9 @@
 # ls -ltr /etc/systemd/system/*.service
 
 [Unit]
-Description=Panel Init
-After=systemd-udev-settle.service
+Description=Panel Init (I2C / Gamma)
+After=systemd-udev-settle.service local-fs.target
 Wants=systemd-udev-settle.service
-Before=dbv.service cdmc.service auto_pipeline.service
 
 [Service]
 Type=oneshot
@@ -25,8 +24,7 @@ ExecStart=-/home/auo/Desktop/CDMC/one_SPI/I2C_Write fd
 #ExecStart=/bin/sleep 0.5
 #ExecStart=/home/auo/Desktop/CDMC/one_SPI/Gamma_Write
 
-KillMode=process
-TimeoutStartSec=600
+TimeoutStartSec=120
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=init

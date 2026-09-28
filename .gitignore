@@ -30,6 +30,5 @@ TestResults.xml
 !05*.csv
 *.bmp
 *.bin
-!test.bin
 *.pyc
-DMC_Example_7_level/
+DMC_Example_7_level/

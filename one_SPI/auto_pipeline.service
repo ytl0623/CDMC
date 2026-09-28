@@ -9,8 +9,8 @@
 
 [Unit]
 Description=CDMC Auto Pipeline & Demura Display
+Requires=init.service
 After=init.service
-Wants=init.service
 
 [Service]
 Type=oneshot
@@ -22,7 +22,6 @@ Environment=LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI
 ExecStartPre=/bin/sleep 0.5
 ExecStart=/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh
 
-KillMode=process
 TimeoutStartSec=600
 StandardOutput=journal
 StandardError=journal
