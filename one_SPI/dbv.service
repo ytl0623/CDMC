@@ -6,7 +6,7 @@
 
 [Unit]
 Description=DBV
-After=auto_pipeline.service multi-user.target
+After=auto_pipeline.service
 Wants=auto_pipeline.service
 
 [Service]
