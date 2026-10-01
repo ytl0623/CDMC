@@ -24,10 +24,10 @@ def solid(r, g, b):                     # 注意 BMP 是 BGR 排列
     return [bytes((b, g, r)) * W] * H
 
 patterns = {
-    "W000": solid(0, 0, 0),
-    "W010": solid(10, 10, 10),
-    "W031": solid(31, 31, 31),
-    "W063": solid(63, 63, 63),
+    "W0": solid(0, 0, 0),
+    "W10": solid(10, 10, 10),
+    "W31": solid(31, 31, 31),
+    "W63": solid(63, 63, 63),
     "W255": solid(255, 255, 255),
     "R255": solid(255, 0, 0),
     "G255": solid(0, 255, 0),
@@ -39,7 +39,7 @@ ramp = []
 for y in range(H):
     v = round(y * 255 / (H - 1))
     ramp.append(bytes((v, v, v)) * W)
-patterns["GrayRamp_B0_T255"] = ramp
+patterns["0-255"] = ramp
 
 for name, rows in patterns.items():
     write_bmp(os.path.join(OUT, name + ".bmp"), rows)
