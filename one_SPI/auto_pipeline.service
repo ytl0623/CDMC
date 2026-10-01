@@ -9,7 +9,7 @@
 
 [Unit]
 Description=CDMC Auto Pipeline & Demura Display
-After=init.service nvidia-drm-modeset.service rc-local.service multi-user.target
+After=init.service nvidia-drm-modeset.service multi-user.target
 Wants=init.service nvidia-drm-modeset.service
 Before=dbv.service
 
