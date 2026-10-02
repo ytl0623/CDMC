@@ -1,0 +1,24 @@
+# sudo cp fd.service /etc/systemd/system/fd.service
+# sudo systemctl daemon-reload
+# sudo systemctl enable fd.service
+# sudo systemctl restart fd.service
+# sudo journalctl -u fd.service -f
+
+[Unit]
+Description=FD Check
+After=auto_pipeline.service
+Wants=auto_pipeline.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI/fd
+ExecStart=/usr/bin/python3 /home/auo/Desktop/CDMC/one_SPI/fd/viewer.py
+
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

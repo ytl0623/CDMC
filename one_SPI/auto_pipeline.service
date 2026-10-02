@@ -11,6 +11,7 @@
 Description=CDMC Auto Pipeline & Demura Display
 After=init.service
 Wants=init.service
+Before=fd.service
 
 [Service]
 Type=oneshot
