@@ -29,7 +29,9 @@ TestResults.xml
 *.csv
 !05*.csv
 *.bmp
+!one_SPI/fd/*.bmp
+!one_SPI/test/*.bmp
 *.bin
 !test.bin
 *.pyc
-DMC_Example_7_level/
+DMC_Example_7_level/

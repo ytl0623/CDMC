@@ -815,7 +815,7 @@ static void Usage(const char *prog)
 int main(int argc, char *argv[])
 {
     struct timespec tStartMain = TimeNow();
-    Mode        mode      = PBI;
+    Mode        mode      = FD;
     bool        doList    = false;
     bool        selectAll = true;
     bool        selected[PANEL_COUNT];
