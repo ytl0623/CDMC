@@ -1,6 +1,6 @@
 import struct, os
 
-W, H = 1320, 1036
+W, H = 1036, 660
 OUT = "./"
 os.makedirs(OUT, exist_ok=True)
 
