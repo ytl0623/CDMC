@@ -5,7 +5,7 @@ OUT = "./"
 os.makedirs(OUT, exist_ok=True)
 
 row_bytes = W * 3
-pad = (4 - row_bytes % 4) % 4          # 1036*3=3108，剛好 4 的倍數，pad=0
+pad = (4 - row_bytes % 4) % 4          # 1320*3=3960，剛好 4 的倍數，pad=0
 img_size = (row_bytes + pad) * H
 
 def write_bmp(path, rows):

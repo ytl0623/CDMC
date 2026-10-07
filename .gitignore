@@ -30,6 +30,7 @@ TestResults.xml
 !05*.csv
 *.bmp
 !one_SPI/fd/*.bmp
+!one_SPI/fd/S06/*.bmp
 !one_SPI/test/*.bmp
 *.bin
 !test.bin
