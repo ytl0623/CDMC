@@ -43,6 +43,8 @@ static const uint8_t CMD_RESET          = 0x00;
 static const uint8_t CMD_UART_RECV      = 0x01;
 static const uint8_t CMD_SPI_WRITE      = 0x02;
 static const uint8_t CMD_DEMURA         = 0x04; // 01:on / 00:off
+static const uint8_t CMD_DG             = 0x05;
+static const uint8_t CMD_OTP_CHECK      = 0x06; // 執行 auto_pipeline.sh all
 static const uint8_t CMD_SHOW_COLOR_RGB = 0x46; // 接收 0x46 R_val, G_val, B_val (ACK 0x01 / FAIL 0xFF)
 
 static const uint8_t CMD_SHOW_BMP       = 0x0A;
@@ -663,10 +665,9 @@ static int run_show_bmp(uint8_t idx) {
 }
 
 // ─── 高速接收 BIN 資料 (3,000,000 bps) ─────────────
-static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
-    static const long FILE_BYTES  = 4621932L;
-    static const long TOTAL_BYTES = FILE_BYTES + 4; // 含 4-byte CheckSum
-    static const int  BUF_SIZE    = 8192;
+static bool receive_bin_data(int fd, const char* out_path = "test.bin", long file_bytes = 4621932L) {
+    const long TOTAL_BYTES = file_bytes + 4; // 含 4-byte CheckSum
+    static const int BUF_SIZE = 8192;
 
     uint8_t* raw_buf = (uint8_t*)malloc(TOTAL_BYTES);
     if (!raw_buf) {
@@ -678,7 +679,8 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
     int     zero_reads = 0;
     int64_t t_start    = now_ms();
 
-    fprintf(stderr, "[BIN ] 開始接收 BIN 資料: 預期 %ld bytes @ 3000000 bps ...\n", TOTAL_BYTES);
+    fprintf(stderr, "[BIN ] 開始接收 BIN 資料 (%s): 預期 %ld bytes @ 3000000 bps ...\n",
+            out_path, TOTAL_BYTES);
 
     while (total_rx < TOTAL_BYTES) {
         struct pollfd pfd;
@@ -733,21 +735,21 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
     fprintf(stderr, "\n");
 
     uint32_t calc_checksum = 0;
-    for (long i = 0; i < FILE_BYTES; i++) {
+    for (long i = 0; i < file_bytes; i++) {
         calc_checksum += raw_buf[i];
     }
 
     uint32_t recv_checksum =
-          (uint32_t)raw_buf[FILE_BYTES + 0]
-        | ((uint32_t)raw_buf[FILE_BYTES + 1] << 8)
-        | ((uint32_t)raw_buf[FILE_BYTES + 2] << 16)
-        | ((uint32_t)raw_buf[FILE_BYTES + 3] << 24);
+          (uint32_t)raw_buf[file_bytes + 0]
+        | ((uint32_t)raw_buf[file_bytes + 1] << 8)
+        | ((uint32_t)raw_buf[file_bytes + 2] << 16)
+        | ((uint32_t)raw_buf[file_bytes + 3] << 24);
 
     bool ok = (calc_checksum == recv_checksum);
     double total_sec = (now_ms() - t_start) / 1000.0;
     fprintf(stderr, "[BIN ] CheckSum 計算=0x%08X 接收=0x%08X  %s  (耗時 %.2f 秒, %.2f KB/s)\n",
             calc_checksum, recv_checksum, ok ? "OK" : "MISMATCH",
-            total_sec, (FILE_BYTES / 1024.0) / (total_sec > 0.001 ? total_sec : 0.001));
+            total_sec, (file_bytes / 1024.0) / (total_sec > 0.001 ? total_sec : 0.001));
 
     if (ok) {
         FILE* fout = fopen(out_path, "wb");
@@ -755,19 +757,25 @@ static bool receive_bin_data(int fd, const char* out_path = "test.bin") {
             fprintf(stderr, "[ERR ] 無法建立檔案 %s: %s\n", out_path, strerror(errno));
             ok = false;
         } else {
-            size_t written = fwrite(raw_buf, 1, FILE_BYTES, fout);
+            size_t written = fwrite(raw_buf, 1, file_bytes, fout);
             fclose(fout);
-            if ((long)written != FILE_BYTES) {
-                fprintf(stderr, "[ERR ] 寫入檔案長度不符: %zu / %ld\n", written, FILE_BYTES);
+            if ((long)written != file_bytes) {
+                fprintf(stderr, "[ERR ] 寫入檔案長度不符: %zu / %ld\n", written, file_bytes);
                 ok = false;
             } else {
-                fprintf(stderr, "[OK  ] BIN 已成功儲存至 %s (%ld bytes)\n", out_path, FILE_BYTES);
+                fprintf(stderr, "[OK  ] BIN 已成功儲存至 %s (%ld bytes)\n", out_path, file_bytes);
             }
         }
     }
 
     free(raw_buf);
     return ok;
+}
+
+// ─── 高速接收 DG.bin 資料 (參考 uart_DG.cpp: 4608 bytes + 4-byte CheckSum) ──
+static bool receive_dg_data(int fd, const char* out_path = "DG.bin") {
+    static const long DG_FILE_BYTES = 4608L;
+    return receive_bin_data(fd, out_path, DG_FILE_BYTES);
 }
 
 // ─── 顯示指定顏色（連動通知 GPU 模組 CDMC 狀態）───────
@@ -777,6 +785,66 @@ static int show_color(uint8_t rVal, uint8_t gVal, uint8_t bVal, bool demura_on) 
     // 同步確保 GPU 端 CDMC 狀態與當前設定一致
     notify_gpu_cdmc(demura_on);
     return run_show_rgb(rVal, gVal, bVal);
+}
+
+// ─── auto_pipeline 模式常數與別名統整 ──────────────────────────
+static const char* PIPELINE_MODE_DEMURA = "demura";
+static const char* PIPELINE_MODE_DG     = "dg";
+static const char* PIPELINE_MODE_ALL    = "all";
+
+// 模式別名統一正規化 (支援 demura/--demura/-d, dg/--dg, all/--all/-a)
+static const char* normalize_pipeline_mode(const char* mode) {
+    if (!mode || !mode[0]) return PIPELINE_MODE_DEMURA;
+    if (std::strcmp(mode, "all") == 0 || std::strcmp(mode, "--all") == 0 ||
+        std::strcmp(mode, "-a") == 0  || std::strcmp(mode, "ALL") == 0   ||
+        std::strcmp(mode, "--ALL") == 0) {
+        return PIPELINE_MODE_ALL;
+    }
+    if (std::strcmp(mode, "dg") == 0 || std::strcmp(mode, "--dg") == 0 ||
+        std::strcmp(mode, "DG") == 0 || std::strcmp(mode, "--DG") == 0) {
+        return PIPELINE_MODE_DG;
+    }
+    if (std::strcmp(mode, "demura") == 0 || std::strcmp(mode, "--demura") == 0 ||
+        std::strcmp(mode, "-d") == 0     || std::strcmp(mode, "DEMURA") == 0   ||
+        std::strcmp(mode, "--DEMURA") == 0) {
+        return PIPELINE_MODE_DEMURA;
+    }
+    return mode;
+}
+
+// ─── 同步執行自動化校正流程與重啟主程式 ─────────────────────
+static bool sync_auto_pipeline(const char* mode = PIPELINE_MODE_DEMURA, int timeout_sec = 60) {
+    const char* norm_mode = normalize_pipeline_mode(mode);
+    g_demura_enabled = false;
+    fprintf(stderr, "[ACT ] 同步執行自動化校正流程 (%s) 與重啟主程式...\n", norm_mode);
+
+    char cmd_buf[512];
+    std::snprintf(cmd_buf, sizeof(cmd_buf),
+                  "/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh %s > /home/auo/Desktop/CDMC/one_SPI/auto_pipeline.log 2>&1",
+                  norm_mode);
+
+    int prc = run_cmd("AUTO_PIPELINE", cmd_buf, timeout_sec);
+    bool ok = (prc == 0);
+
+    if (ok) {
+        // 確認 GPU 主程式通訊管道 (/tmp/cdmc_cmd) 已建立就緒（最多等待 3 秒）
+        bool fifo_ready = false;
+        for (int i = 0; i < 30; i++) {
+            if (access(CDMC_FIFO_PATH, F_OK) == 0) {
+                fifo_ready = true;
+                break;
+            }
+            usleep(100 * 1000);
+        }
+        if (fifo_ready) {
+            fprintf(stderr, "[ACT ] GPU 補償主程式與通訊管道已完全就緒。\n");
+        } else {
+            fprintf(stderr, "[WARN] auto_pipeline.sh 已結束，但尚未偵測到 %s\n", CDMC_FIFO_PATH);
+        }
+    } else {
+        fprintf(stderr, "[ERR ] auto_pipeline.sh 執行失敗 (code=%d)，詳細請見 /home/auo/Desktop/CDMC/one_SPI/auto_pipeline.log\n", prc);
+    }
+    return ok;
 }
 
 // ─── 主迴圈 ──────────────────────────────────────
@@ -915,46 +983,24 @@ int main() {
 
         case CMD_SPI_WRITE: // 0x02 燒錄 BIN 到 flash (SPI_write)
         {
+            // 1. SPI_Write 動態適配面板 (單片 --panel 0/1, 雙片 --all，逾時 90 秒)
             const char* panel_arg = get_panel_arg();
             char spi_write_cmd[256];
             std::snprintf(spi_write_cmd, sizeof(spi_write_cmd), "./SPI_Write %s test.bin", panel_arg);
 
-            // 1. 先執行 SPI 燒錄 (逾時 90 秒)
             int rc = run_cmd("SPI_WRITE", spi_write_cmd, 90);
             bool ok = (rc == 0);
 
-            // 2. 【做法 B 同步等待】：燒錄成功後，同步執行自動化校正流程與重啟主程式
+            // 2. 【同步等待】：燒錄成功後，同步執行自動化校正流程與重啟主程式
             //    確保 Flash 回讀、28 張 BMP 產檔與 GPU 主程式啟動完全就緒 (逾時 30 秒)
             if (ok) {
-                g_demura_enabled = false;
-                fprintf(stderr, "[ACT ] 燒錄成功，同步執行自動化校正流程與重啟主程式...\n");
-
-                int prc = run_cmd("AUTO_PIPELINE",
-                                  "/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh > /tmp/pipeline.log 2>&1",
-                                  30);
-                ok = (prc == 0);
-
-                if (ok) {
-                    // 3. 確認 GPU 主程式通訊管道 (/tmp/cdmc_cmd) 已建立就緒（最多等待 3 秒）
-                    bool fifo_ready = false;
-                    for (int i = 0; i < 30; i++) {
-                        if (access(CDMC_FIFO_PATH, F_OK) == 0) {
-                            fifo_ready = true;
-                            break;
-                        }
-                        usleep(100 * 1000);
-                    }
-                    if (fifo_ready) {
-                        fprintf(stderr, "[ACT ] GPU 補償主程式與通訊管道已完全就緒。\n");
-                    } else {
-                        fprintf(stderr, "[WARN] auto_pipeline.sh 已結束，但尚未偵測到 %s\n", CDMC_FIFO_PATH);
-                    }
-                } else {
-                    fprintf(stderr, "[ERR ] auto_pipeline.sh 執行失敗 (code=%d)\n", prc);
-                }
+                fprintf(stderr, "[ACT ] SPI_Write 寫入 Flash 成功。\n");
+                ok = sync_auto_pipeline(PIPELINE_MODE_DEMURA);
+            } else {
+                fprintf(stderr, "[ERR ] SPI_Write 寫入 Flash 失敗 (code=%d)\n", rc);
             }
 
-            // 4. 一切完全就緒後，才回送 ACK 給上位機
+            // 3. 一切完全就緒後，才回送 ACK 給上位機
             delay_before_ack();
             send_result(g_fd, frame, ok);
             break;
@@ -981,6 +1027,48 @@ int main() {
                 delay_before_ack();
                 send_result(g_fd, frame, false);
             }
+            break;
+        }
+
+        case CMD_DG: // 0x05 切換成 3,000,000 bps 接收 DG.bin，執行 DG_Write 寫入 Flash，回覆後切回 57,600
+        {
+            fprintf(stderr, "[ACT ] 切換 baudrate 至 3000000 接收 DG.bin ...\n");
+            set_serial_baud(g_fd, HIGH_BAUD);
+            bool ok = receive_dg_data(g_fd, "DG.bin");
+
+            if (ok) {
+                // 1. DG_Write 動態適配面板 (單片 --panel 0/1, 雙片 --all，逾時 30 秒)
+                const char* panel_arg = get_panel_arg();
+                char dg_write_cmd[256];
+                std::snprintf(dg_write_cmd, sizeof(dg_write_cmd), "./DG_Write %s DG.bin", panel_arg);
+
+                int rc = run_cmd("DG_WRITE", dg_write_cmd, 30);
+                ok = (rc == 0);
+                if (ok) {
+                    fprintf(stderr, "[ACT ] DG_Write 寫入 Flash 成功。\n");
+                } else {
+                    fprintf(stderr, "[ERR ] DG_Write 寫入 Flash 失敗 (code=%d)\n", rc);
+                }
+            } else {
+                fprintf(stderr, "[ERR ] 接收 DG.bin 失敗，略過 DG_Write 寫入 Flash\n");
+            }
+
+            delay_before_ack();
+            send_result(g_fd, frame, ok);
+
+            tcdrain(g_fd);
+            usleep(50 * 1000);
+            set_serial_baud(g_fd, DEFAULT_BAUD);
+            fprintf(stderr, "[ACT ] Baudrate 已還原為 57600\n");
+            break;
+        }
+
+        case CMD_OTP_CHECK: // 0x06 執行 auto_pipeline.sh all
+        {
+            fprintf(stderr, "[ACT ] OTP Check (0x06): 執行 auto_pipeline.sh %s ...\n", PIPELINE_MODE_ALL);
+            bool ok = sync_auto_pipeline(PIPELINE_MODE_ALL, 60);
+            delay_before_ack();
+            send_result(g_fd, frame, ok);
             break;
         }
 

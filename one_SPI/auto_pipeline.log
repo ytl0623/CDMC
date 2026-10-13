@@ -1,0 +1,84 @@
+[AutoPipeline 17:34:28] === 啟動跨目錄自動化校正流程 [模式: all] ===
+[AutoPipeline 17:34:28] 偵測到面板目標解析度: 1036 x 660
+[AutoPipeline 17:34:28] [單片模式 1036x660] 執行 SPI 讀取單片面板 Flash...
+
+=== Panel 對照 (依內建埠位表) ===
+  [0] LEFT   usb=1-2.1     base=0x00001040 A=0x00001041 B=0x00001042 OK
+  [1] RIGHT  usb=1-2.3     未連接
+
+--- 目前掃到的 FT4222 ---
+  usb=1-2.1     base=0x00001040 A=Y B=Y 
+
+
+=== 啟動平行讀取 (1 片 Flash 同時執行) ===
+[LEFT] 開始讀取 usb=1-2.1 (長度: 4621936 bytes, 輸出: test.bin)
+[LEFT] QSPI 讀取進度:   0.7% [Addr: 0x000000]
+[LEFT] QSPI 讀取進度:  12.1% [Addr: 0x080000]
+[LEFT] QSPI 讀取進度:  23.4% [Addr: 0x100000]
+[LEFT] QSPI 讀取進度:  34.7% [Addr: 0x180000]
+[LEFT] QSPI 讀取進度:  46.1% [Addr: 0x200000]
+[LEFT] QSPI 讀取進度:  57.4% [Addr: 0x280000]
+[LEFT] QSPI 讀取進度:  68.8% [Addr: 0x300000]
+[LEFT] QSPI 讀取進度:  80.1% [Addr: 0x380000]
+[LEFT] QSPI 讀取進度:  91.5% [Addr: 0x400000]
+[LEFT] QSPI 讀取進度: 100.0% [Addr: 0x468000]
+[LEFT] ---------------- 總結 ----------------
+[LEFT] 輸出檔案     : test.bin
+[LEFT] 寫入檔案大小 : 4621932 Bytes
+[LEFT] 讀取耗時     : 1.825 秒
+[LEFT] 平均速度     : 2473.50 KB/s
+[LEFT] 計算 Checksum: 0x1D302279 (QSPI 資料累加)
+[LEFT] 回讀 Checksum: 0x1D302279 (Single SPI 0x03 驗證: OK)
+[LEFT] 讀取狀態     : [ PASS ]
+[LEFT] --------------------------------------
+
+=== 平行讀取完成, 總耗時: 1.824900 秒 (1824.900 ms) ===
+
+==============================================
+全部 panel 讀取與 Checksum 驗證成功。
+操作完成, 設備已關閉, 程式總執行時間: 1.842448 秒 (1842.448 ms)。
+[AutoPipeline 17:34:28] 開始解析單片 BIN 產出 28 張補償圖 (含 R/G/B/W 各 7 階，不旋轉)...
+[OK] Generated 28 compensation BMPs (R, G, B, W) to /home/auo/Desktop/Demo/X11_GPU_to_DP/single
+[AutoPipeline 17:34:28] [DG] 執行 DG_Read 回讀 Flash DG.bin...
+[提示] USB 列舉尚未完成, 等待中...
+[自動偵測] 偵測到單片面板 (僅 1-2.1 LEFT 在線) -> 啟動單片讀取模式 (panel 0)
+
+=== Panel 對照 (依內建埠位表) ===
+  [0] LEFT   usb=1-2.1     base=0x00001040 A=0x00001041 B=0x00001042 OK
+  [1] RIGHT  usb=1-2.3     未連接
+
+--- 目前掃到的 FT4222 ---
+  usb=1-2.1     base=0x00001040 A=Y B=Y 
+
+
+=== 啟動 DG 回讀 (1 片 Flash 同時執行) ===
+[LEFT] 開始讀取 DG 資料: usb=1-2.1 (輸出: DG.bin)
+[LEFT] ---------------- 總結 ----------------
+[LEFT] 輸出檔案     : DG.bin
+[LEFT] 檔案大小     : 4608 Bytes
+[LEFT] 讀取耗時     : 0.027 秒
+[LEFT] 平均速度     : 169.60 KB/s
+[LEFT] 計算 Checksum: 0x00049F80
+[LEFT] 回讀 Checksum: 0x00049F80 (驗證: OK)
+[LEFT] 讀取狀態     : [ PASS ]
+[LEFT] --------------------------------------
+
+=== 平行讀取完成, 總耗時: 0.026644 秒 (26.644 ms) ===
+
+==============================================
+全部選取之 panel DG 回讀與 Checksum 驗證成功。
+操作完成, 設備已關閉, 程式總執行時間: 1.220090 秒 (1220.090 ms)。
+[AutoPipeline 17:34:28] [DG] 執行 bin_to_csv 解析 DG.bin 產出 DG.csv...
+還原完成 (1024點),  ...
+
+Channel 0 抽樣法: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 
+Channel 1 抽樣法: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 
+Channel 2 抽樣法: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 
+已輸出 /home/auo/Desktop/CDMC/one_SPI/DG.csv
+[AutoPipeline 17:34:28] [DG] 複製 DG.csv 覆蓋至 /home/auo/Desktop/Demo/X11_GPU_to_DP/DG.csv
+[AutoPipeline 17:34:28] 更新 config.csv 的 demura_bmp_folder_path -> /home/auo/Desktop/Demo/X11_GPU_to_DP/single
+[AutoPipeline 17:34:28] [模式: dg] 更新 config.csv 的 dg_csv_path -> /home/auo/Desktop/Demo/X11_GPU_to_DP/DG.csv (啟用 DG)
+[AutoPipeline 17:34:28] 啟動 ./run_demo.sh ...
+[AutoPipeline 17:34:28] === 自動化校正流程已成功完成並啟動主程式 [模式: all] ===
+[啟動腳本] 已成功切換工作目錄至: /home/auo/Desktop/Demo/X11_GPU_to_DP
+[啟動腳本] 準備啟動主程式...

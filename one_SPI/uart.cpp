@@ -1,7 +1,7 @@
 /*
 高速：57600, 115200, 230400, 460800, 921600 bps
 
-sudo g++ -O3 -Wall uart.cpp -o uart  -lpthread
+sudo g++ -O3 -Wall uart.cpp -o uart -lpthread
 sudo ./uart 
 
 

@@ -28,10 +28,12 @@ TestResults.xml
 *.mp4
 *.csv
 !05*.csv
+!DG.csv
 *.bmp
 !one_SPI/fd/*.bmp
 !one_SPI/test/*.bmp
 *.bin
 !test.bin
+!DG.bin
 *.pyc
 DMC_Example_7_level/
