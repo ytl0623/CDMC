@@ -1,9 +1,21 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 #
-#   python viewer.py                  從 S06 第一張開始自動輪播
+#   python viewer.py                  全螢幕檢視圖片（bar 預設關閉，由鍵盤切換）
+#   python viewer.py --auto           開啟自動輪播（預設每 1 秒換一張）
 #   python viewer.py --interval 5     每 5 秒換一張
-#   python viewer.py --no-auto        不自動輪播，停在第一張
-#   python viewer.py 11               直接顯示 11.bmp 並暫停輪播
-#   python viewer.py --show-panel     啟動時顯示控制面板
+#   python viewer.py --level 2        設定啟動亮度為第 2 檔 (1~6)
+#   python viewer.py 11               直接顯示 11.bmp
+#   python viewer.py --show-panel     啟動時顯示控制面板 (亦支援 --show-bar)
+#
+#   鍵盤快捷鍵：
+#     ↑ / ↓          : 調整面板亮度（亮 / 暗，檔位 1 ~ 6，參考 branch CW dbv.c）
+#     1 ~ 6          : 直接切換至對應亮度檔位 (1: 最亮 ~ 6: 最暗)
+#     ← / →          : 切換上一張 / 下一張圖片 (PageUp / PageDown / [ / ])
+#     空白鍵 (Space) : 播放 / 暫停自動輪播
+#     Ctrl / Tab / b : 顯示 / 隱藏控制 bar (預設關閉)
+#     F11            : 切換全螢幕
+#     Esc / q        : 離開
 #
 
 import tkinter as tk
@@ -13,6 +25,9 @@ import re
 import struct
 import socket
 import threading
+import time
+import subprocess
+import ctypes
 
 DEFAULT_PORT = 18888
 
@@ -29,9 +44,272 @@ ACCENT = "#4d9cff"
 PATTERN_SUBDIR = "S06"
 # 面板上每列顯示的按鈕數
 BUTTON_COLS = 8
-# 自動輪播：預設開啟，每張停留秒數（可用 --interval 秒數 覆寫）
-AUTO_PLAY_DEFAULT = True
+# 自動輪播：bar 預設關閉時由鍵盤左右切換圖片；auto 預設為 False，按空白鍵或 --auto 啟用
+AUTO_PLAY_DEFAULT = False
 AUTO_PLAY_INTERVAL_SEC = 1.0
+
+
+# ==============================================================================
+# DBV 亮度控制 (參考 branch CW 的 dbv.c)
+#
+# 檔位 1~6 設定表：
+#   第 1 檔: 0xD6, 0x85 (最亮)
+#   第 2 檔: 0xD6, 0x3E
+#   第 3 檔: 0xD6, 0x15
+#   第 4 檔: 0xD6, 0x09
+#   第 5 檔: 0xD6, 0x04
+#   第 6 檔: 0xD6, 0x02 (最暗)
+#
+# 寫入方式：
+#   write(0xFE, 0x62)
+#   write(0x4E, data0)
+#   write(0x4F, data1)
+#   write(0x28, data0)
+#   write(0x29, data1)
+# ==============================================================================
+
+DBV_LEVELS = [
+    {"level": 1, "data0": 0xD6, "data1": 0x85, "desc": "最亮"},
+    {"level": 2, "data0": 0xD6, "data1": 0x3E, "desc": ""},
+    {"level": 3, "data0": 0xD6, "data1": 0x15, "desc": ""},
+    {"level": 4, "data0": 0xD6, "data1": 0x09, "desc": ""},
+    {"level": 5, "data0": 0xD6, "data1": 0x04, "desc": ""},
+    {"level": 6, "data0": 0xD6, "data1": 0x02, "desc": "最暗"},
+]
+LEVEL_COUNT = len(DBV_LEVELS)
+
+
+class FT4222DirectDriver:
+    """透過 ctypes 調用 libft4222 與 libftd2xx 直接控制 FT4222 I2C 晶片寫入 DBV 暫存器"""
+
+    def __init__(self, search_dirs=None):
+        self.d2xx = None
+        self.ft4222 = None
+        self.available = False
+        self._load_libs(search_dirs or [])
+
+    def _load_libs(self, search_dirs):
+        d2xx_names = ["libftd2xx.so", "ftd2xx.dll", "libftd2xx.dylib"]
+        ft4222_names = ["libft4222.so", "LibFT4222.dll", "libft4222.dylib"]
+
+        d2xx_lib = None
+        ft4222_lib = None
+
+        for d in search_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            for name in d2xx_names:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    try:
+                        d2xx_lib = ctypes.CDLL(p)
+                        break
+                    except Exception:
+                        pass
+            for name in ft4222_names:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    try:
+                        ft4222_lib = ctypes.CDLL(p)
+                        break
+                    except Exception:
+                        pass
+            if d2xx_lib and ft4222_lib:
+                break
+
+        if not d2xx_lib:
+            for name in ["ftd2xx", "libftd2xx.so"]:
+                try:
+                    d2xx_lib = ctypes.CDLL(name)
+                    break
+                except Exception:
+                    pass
+
+        if not ft4222_lib:
+            for name in ["ft4222", "libft4222.so"]:
+                try:
+                    ft4222_lib = ctypes.CDLL(name)
+                    break
+                except Exception:
+                    pass
+
+        if not d2xx_lib or not ft4222_lib:
+            return
+
+        try:
+            self.FT_CreateDeviceInfoList = d2xx_lib.FT_CreateDeviceInfoList
+            self.FT_CreateDeviceInfoList.argtypes = [ctypes.POINTER(ctypes.c_ulong)]
+            self.FT_CreateDeviceInfoList.restype = ctypes.c_ulong
+
+            self.FT_GetDeviceInfoDetail = d2xx_lib.FT_GetDeviceInfoDetail
+            self.FT_GetDeviceInfoDetail.argtypes = [
+                ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)
+            ]
+            self.FT_GetDeviceInfoDetail.restype = ctypes.c_ulong
+
+            self.FT_OpenEx = d2xx_lib.FT_OpenEx
+            self.FT_OpenEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+            self.FT_OpenEx.restype = ctypes.c_ulong
+
+            self.FT_Close = d2xx_lib.FT_Close
+            self.FT_Close.argtypes = [ctypes.c_void_p]
+            self.FT_Close.restype = ctypes.c_ulong
+
+            self.FT4222_I2CMaster_Init = ft4222_lib.FT4222_I2CMaster_Init
+            self.FT4222_I2CMaster_Init.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            self.FT4222_I2CMaster_Init.restype = ctypes.c_int
+
+            self.FT4222_I2CMaster_Reset = ft4222_lib.FT4222_I2CMaster_Reset
+            self.FT4222_I2CMaster_Reset.argtypes = [ctypes.c_void_p]
+            self.FT4222_I2CMaster_Reset.restype = ctypes.c_int
+
+            self.FT4222_I2CMaster_Write = ft4222_lib.FT4222_I2CMaster_Write
+            self.FT4222_I2CMaster_Write.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint16)
+            ]
+            self.FT4222_I2CMaster_Write.restype = ctypes.c_int
+
+            self.FT4222_UnInitialize = ft4222_lib.FT4222_UnInitialize
+            self.FT4222_UnInitialize.argtypes = [ctypes.c_void_p]
+            self.FT4222_UnInitialize.restype = ctypes.c_int
+
+            self.available = True
+        except Exception as e:
+            print(f"[DBV] FT4222 ctypes 綁定異常: {e}", file=sys.stderr)
+            self.available = False
+
+    def write_reg(self, handle, reg, val, retries=3):
+        buf = (ctypes.c_uint8 * 2)(reg, val)
+        xfer = ctypes.c_uint16(0)
+        # PANEL_ADDR_7BIT = 0x40
+        for _ in range(retries):
+            st = self.FT4222_I2CMaster_Write(handle, 0x40, buf, 2, ctypes.byref(xfer))
+            if st == 0 and xfer.value == 2:
+                return True
+            self.FT4222_I2CMaster_Reset(handle)
+            time.sleep(0.001)
+        return False
+
+    def apply_level(self, data0, data1):
+        if not self.available:
+            return 0
+        num_devs = ctypes.c_ulong(0)
+        if self.FT_CreateDeviceInfoList(ctypes.byref(num_devs)) != 0 or num_devs.value == 0:
+            return 0
+
+        success_count = 0
+        for i in range(num_devs.value):
+            flags = ctypes.c_ulong(0)
+            dev_type = ctypes.c_ulong(0)
+            dev_id = ctypes.c_ulong(0)
+            loc_id = ctypes.c_ulong(0)
+            serial = ctypes.create_string_buffer(64)
+            desc = ctypes.create_string_buffer(64)
+            dummy_h = ctypes.c_void_p(0)
+
+            st = self.FT_GetDeviceInfoDetail(
+                i, ctypes.byref(flags), ctypes.byref(dev_type),
+                ctypes.byref(dev_id), ctypes.byref(loc_id),
+                serial, desc, ctypes.byref(dummy_h)
+            )
+            if st != 0:
+                continue
+
+            desc_str = desc.value.decode("utf-8", errors="ignore")
+            if "FT4222" not in desc_str:
+                continue
+
+            # 只要 Interface A (locId & 0xF == 1 或 desc 包含 "FT4222 A")
+            if ("FT4222 A" not in desc_str) and ((loc_id.value & 0xF) != 1):
+                continue
+
+            h = ctypes.c_void_p(0)
+            if self.FT_OpenEx(ctypes.c_void_p(loc_id.value), 4, ctypes.byref(h)) != 0 or not h:
+                continue
+
+            try:
+                if self.FT4222_I2CMaster_Init(h, 400) != 0:
+                    continue
+                self.FT4222_I2CMaster_Reset(h)
+                time.sleep(0.01)
+
+                ok = True
+                for reg, val in [(0xFE, 0x62), (0x4E, data0), (0x4F, data1), (0x28, data0), (0x29, data1)]:
+                    if not self.write_reg(h, reg, val):
+                        ok = False
+                        break
+                    time.sleep(0.0002)
+
+                if ok:
+                    success_count += 1
+            finally:
+                self.FT4222_UnInitialize(h)
+                self.FT_Close(h)
+
+        return success_count
+
+
+class DBVController:
+    """亮度控制管理器，整合 Direct Driver 與 dbv 執行檔"""
+
+    def __init__(self, one_spi_dir=None):
+        self.one_spi_dir = one_spi_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        search_dirs = [
+            self.one_spi_dir,
+            "/home/auo/Desktop/CDMC/one_SPI",
+            os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
+        ]
+        self.driver = FT4222DirectDriver(search_dirs)
+
+    def apply_level(self, level):
+        if level < 1:
+            level = 1
+        elif level > LEVEL_COUNT:
+            level = LEVEL_COUNT
+
+        entry = DBV_LEVELS[level - 1]
+        data0, data1 = entry["data0"], entry["data1"]
+        desc = f"  {entry['desc']}" if entry["desc"] else ""
+
+        # 1. 優先嘗試 ctypes Direct FT4222
+        if self.driver.available:
+            try:
+                cnt = self.driver.apply_level(data0, data1)
+                if cnt > 0:
+                    print(f"[DBV] Direct FT4222 套用成功: 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{desc} [{cnt} 片]")
+                    return True
+            except Exception as e:
+                print(f"[DBV] Direct FT4222 異常: {e}", file=sys.stderr)
+
+        # 2. 嘗試呼叫 dbv 執行檔
+        dbv_candidates = [
+            os.path.join(self.one_spi_dir, "dbv"),
+            "/home/auo/Desktop/CDMC/one_SPI/dbv",
+            "dbv",
+        ]
+        for dbv_path in dbv_candidates:
+            if os.path.isfile(dbv_path) and os.access(dbv_path, os.X_OK):
+                try:
+                    res = subprocess.run([dbv_path, "--set", str(level)],
+                                         capture_output=True, text=True, timeout=2.0)
+                    if res.returncode == 0:
+                        print(f"[DBV] 執行檔套用成功: {res.stdout.strip()}")
+                        return True
+                    # 嘗試 sudo -n
+                    res = subprocess.run(["sudo", "-n", dbv_path, "--set", str(level)],
+                                         capture_output=True, text=True, timeout=2.0)
+                    if res.returncode == 0:
+                        print(f"[DBV] sudo 執行檔套用成功: {res.stdout.strip()}")
+                        return True
+                except Exception:
+                    pass
+
+        # 3. 模擬 / 無硬體連接時記錄輸出
+        print(f"[DBV] 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{desc}")
+        return True
 
 
 def get_fd_dir():
@@ -220,7 +498,8 @@ class Tooltip:
 class FDFullscreenApp:
 
     def __init__(self, root, initial_target=None, hide_panel=True,
-                 auto_play=AUTO_PLAY_DEFAULT, interval_sec=AUTO_PLAY_INTERVAL_SEC):
+                 auto_play=AUTO_PLAY_DEFAULT, interval_sec=AUTO_PLAY_INTERVAL_SEC,
+                 initial_level=1, invert_brightness=False):
         self.root = root
         self.auto_play = bool(auto_play)
         self.interval_ms = max(200, int(float(interval_sec) * 1000))
@@ -231,26 +510,59 @@ class FDFullscreenApp:
 
         self.fd_dir = get_fd_dir()
         self.pattern_dir = os.path.join(self.fd_dir, PATTERN_SUBDIR)
+        self.one_spi_dir = os.path.abspath(os.path.join(self.fd_dir, ".."))
 
         self._running = True
         self.server_sock = None
         self.current_bmp_photo = None
         self.current_filename = None
 
+        # 亮度控制狀態 (1 ~ 6 檔，參考 branch CW dbv.c)
+        self.brightness_level = max(1, min(LEVEL_COUNT, int(initial_level)))
+        self.invert_brightness = bool(invert_brightness)
+        self.dbv = DBVController(one_spi_dir=self.one_spi_dir)
+
+        # 非同步 DBV 寫入背景線程
+        self._dbv_lock = threading.Lock()
+        self._pending_dbv_level = None
+        self._dbv_event = threading.Event()
+        self._dbv_thread = threading.Thread(target=self._dbv_worker, daemon=True)
+        self._dbv_thread.start()
+
         # 輪播清單：S06 資料夾內所有 BMP（依檔名自然排序）
         self.patterns = scan_pattern_bmps(self.pattern_dir)
 
+        # 快捷鍵綁定
         self.root.bind("<Escape>", lambda e: self.on_close())
+        self.root.bind("<q>", lambda e: self.on_close())
+        self.root.bind("<Q>", lambda e: self.on_close())
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<F11>", self.toggle_fullscreen)
+
+        # 控制列 (bar / 面板) 顯示與隱藏
         self.root.bind("<Control_L>", self.toggle_panel)
         self.root.bind("<Control_R>", self.toggle_panel)
-        self.root.bind("<Prior>", lambda e: self.step_pattern(-1))
-        self.root.bind("<Next>", lambda e: self.step_pattern(1))
+        self.root.bind("<b>", lambda e: self.toggle_panel())
+        self.root.bind("<B>", lambda e: self.toggle_panel())
+        self.root.bind("<Tab>", lambda e: self.toggle_panel())
+
+        # 鍵盤左右切換圖片
         self.root.bind("<Left>", lambda e: self.step_pattern(-1))
         self.root.bind("<Right>", lambda e: self.step_pattern(1))
+        self.root.bind("<Prior>", lambda e: self.step_pattern(-1))
+        self.root.bind("<Next>", lambda e: self.step_pattern(1))
         self.root.bind("<bracketleft>", lambda e: self.step_pattern(-1))
         self.root.bind("<bracketright>", lambda e: self.step_pattern(1))
+
+        # 鍵盤上下調整亮暗 (Up: 亮, Down: 暗)
+        self.root.bind("<Up>", lambda e: self.adjust_brightness(1))
+        self.root.bind("<Down>", lambda e: self.adjust_brightness(-1))
+
+        # 數字鍵 1~6 直接切換至對應檔位
+        for k in range(1, 7):
+            self.root.bind(str(k), lambda e, lv=k: self.set_brightness_level(lv))
+            self.root.bind(f"<KP_{k}>", lambda e, lv=k: self.set_brightness_level(lv))
+
         self.root.bind("<space>", self.toggle_auto_play)
 
         self.image_label = tk.Label(root, bg="#000000")
@@ -260,16 +572,35 @@ class FDFullscreenApp:
             target.bind("<Double-Button-1>", self.on_bg_click)
             target.bind("<Button-3>", self.on_bg_right_click)
 
+        # 螢幕 OSD 浮動提示標籤（bar 關閉時提供即時視覺回饋）
+        self.osd_label = tk.Label(
+            self.root,
+            text="",
+            bg="#11151c",
+            fg="#5fd38d",
+            font=("Consolas", 14, "bold"),
+            relief=tk.SOLID,
+            bd=1,
+            highlightbackground="#4d9cff",
+            highlightthickness=1,
+            padx=16,
+            pady=8,
+        )
+        self._osd_job = None
+
         self.is_panel_visible = True
         self.panel_x, self.panel_y = 54, 54
         rows = max(1, (len(self.patterns) + BUTTON_COLS - 1) // BUTTON_COLS)
-        self.panel_w, self.panel_h = 500, 220 + rows * 36
+        self.panel_w, self.panel_h = 520, 280 + rows * 36
 
         self._build_panel()
         if hide_panel:
-            # 啟動時視窗尚未顯示，直接隱藏，保留預設位置（不讀取 winfo_x/y 以免變成 0,0）
+            # bar 預設關閉（隱藏控制面板）
             self.control_frame.place_forget()
             self.is_panel_visible = False
+
+        # 初始化套用亮度
+        self.set_brightness_level(self.brightness_level, user_triggered=False)
 
         if not initial_target and self.patterns:
             initial_target = self.patterns[0][1]
@@ -311,16 +642,16 @@ class FDFullscreenApp:
         Tooltip(btn_close, "關閉 (Esc)")
 
         btn_hide = tk.Button(header, text="─", command=self.hide_panel,
-                             bg="#20252e", fg=MUTED, activebackground="#353c48",
-                             activeforeground=WHITE, relief=tk.FLAT, bd=0,
-                             cursor="hand2", font=("Segoe UI", 10, "bold"),
-                             width=3, height=1)
+                              bg="#20252e", fg=MUTED, activebackground="#353c48",
+                              activeforeground=WHITE, relief=tk.FLAT, bd=0,
+                              cursor="hand2", font=("Segoe UI", 10, "bold"),
+                              width=3, height=1)
         btn_hide.pack(side=tk.RIGHT, padx=(0, 2), pady=11)
         btn_hide.bind("<Enter>", lambda e: btn_hide.config(bg="#353c48", fg=WHITE))
         btn_hide.bind("<Leave>", lambda e: btn_hide.config(bg="#20252e", fg=MUTED))
-        Tooltip(btn_hide, "隱藏面板 (點擊螢幕任意處或按 Ctrl 重新顯示)")
+        Tooltip(btn_hide, "隱藏面板 (點擊螢幕任意處或按 Ctrl / b 重新顯示)")
 
-        hint = tk.Label(header, text="點擊螢幕/Ctrl：顯示面版", bg="#20252e", fg=MUTED,
+        hint = tk.Label(header, text="點擊螢幕/Ctrl/b：顯示面板", bg="#20252e", fg=MUTED,
                         font=("TkDefaultFont", 8))
         hint.pack(side=tk.RIGHT, padx=(0, 10))
         for w in (header, title, hint):
@@ -330,17 +661,43 @@ class FDFullscreenApp:
         body = tk.Frame(self.control_frame, bg=PANEL, padx=16, pady=14)
         body.pack(fill=tk.BOTH, expand=True)
 
-        self.preview = tk.Frame(body, bg=CARD, height=48,
+        self.preview = tk.Frame(body, bg=CARD, height=44,
                                 highlightbackground=BORDER, highlightthickness=1)
-        self.preview.pack(fill=tk.X, pady=(0, 12))
+        self.preview.pack(fill=tk.X, pady=(0, 10))
         self.preview.pack_propagate(False)
         self.preview_text = tk.Label(self.preview, bg=CARD, fg=WHITE,
-                                     font=("Consolas", 13, "bold"))
+                                     font=("Consolas", 12, "bold"))
         self.preview_text.pack(expand=True)
 
+        # ----- DBV 亮度檔位控制 (參考 branch CW dbv.c) -----
+        dbv_section = tk.Frame(body, bg=PANEL)
+        dbv_section.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(dbv_section, text="DBV 亮度檔位 (鍵盤 ↑ 亮 / ↓ 暗，1~6)",
+                 bg=PANEL, fg=MUTED,
+                 font=("TkDefaultFont", 9, "bold")).pack(side=tk.LEFT)
+        self.dbv_status_label = tk.Label(dbv_section, text="", bg=PANEL, fg="#5fd38d",
+                                         font=("Consolas", 9, "bold"))
+        self.dbv_status_label.pack(side=tk.RIGHT)
+
+        dbv_grid = tk.Frame(body, bg=PANEL)
+        dbv_grid.pack(fill=tk.X, pady=(0, 10))
+        for c in range(LEVEL_COUNT):
+            dbv_grid.columnconfigure(c, weight=1, uniform="dbv")
+
+        self.dbv_buttons = {}
+        for entry in DBV_LEVELS:
+            lv = entry["level"]
+            lbl = f"{lv}"
+            if entry["desc"]:
+                lbl = f"{lv} ({entry['desc']})"
+            b = self._button(dbv_grid, lbl, lambda l=lv: self.set_brightness_level(l))
+            b.grid(row=0, column=lv - 1, sticky="ew", padx=2, pady=2)
+            self.dbv_buttons[lv] = b
+
+        # ----- 圖片清單 -----
         section_row = tk.Frame(body, bg=PANEL)
         section_row.pack(fill=tk.X, pady=(0, 5))
-        tk.Label(section_row, text=f"{PATTERN_SUBDIR} Pattern（{len(self.patterns)} 張）",
+        tk.Label(section_row, text=f"{PATTERN_SUBDIR} Pattern（{len(self.patterns)} 張，← / → 切換）",
                  bg=PANEL, fg=MUTED,
                  font=("TkDefaultFont", 9, "bold")).pack(side=tk.LEFT)
         self.auto_status_label = tk.Label(section_row, text="", bg=PANEL, fg=MUTED,
@@ -395,6 +752,83 @@ class FDFullscreenApp:
 
         self._update_play_ui()
 
+    # ---------- OSD 浮動提示 ----------
+    def show_osd(self, text, duration_ms=1500, fg="#5fd38d"):
+        if self._osd_job:
+            try:
+                self.root.after_cancel(self._osd_job)
+            except Exception:
+                pass
+            self._osd_job = None
+        self.osd_label.config(text=text, fg=fg)
+        self.osd_label.place(relx=0.5, rely=0.08, anchor=tk.CENTER)
+        self.osd_label.lift()
+        self._osd_job = self.root.after(duration_ms, self._hide_osd)
+
+    def _hide_osd(self):
+        self._osd_job = None
+        self.osd_label.place_forget()
+
+    # ---------- 亮度檔位控制 (參考 branch CW dbv.c) ----------
+    def _dbv_worker(self):
+        while self._running:
+            self._dbv_event.wait(timeout=0.2)
+            if not self._running:
+                break
+            with self._dbv_lock:
+                target = self._pending_dbv_level
+                self._pending_dbv_level = None
+                self._dbv_event.clear()
+            if target is not None:
+                self.dbv.apply_level(target)
+
+    def set_brightness_level(self, level, user_triggered=True):
+        level = max(1, min(LEVEL_COUNT, int(level)))
+        self.brightness_level = level
+        self.highlight_dbv_buttons(level)
+
+        entry = DBV_LEVELS[level - 1]
+        desc_txt = f"  {entry['desc']}" if entry["desc"] else ""
+        icon = "🔆" if level <= 3 else "🔅"
+        msg = f"{icon}  亮度: 第 {level} 檔 (0x{entry['data0']:02X}, 0x{entry['data1']:02X}){desc_txt}"
+
+        if user_triggered:
+            self.show_osd(msg, duration_ms=1500, fg="#5fd38d")
+
+        # 排入非同步硬體寫入佇列
+        with self._dbv_lock:
+            self._pending_dbv_level = level
+            self._dbv_event.set()
+
+        return "break"
+
+    def adjust_brightness(self, step):
+        """
+        step > 0: 變亮 (往第 1 檔最亮方向調整)
+        step < 0: 變暗 (往第 6 檔最暗方向調整)
+        若啟用 invert_brightness: 反轉方向
+        """
+        if self.invert_brightness:
+            step = -step
+        if step > 0:
+            target = max(1, self.brightness_level - 1)
+        else:
+            target = min(LEVEL_COUNT, self.brightness_level + 1)
+        return self.set_brightness_level(target, user_triggered=True)
+
+    def highlight_dbv_buttons(self, active_level):
+        for lv, btn in self.dbv_buttons.items():
+            if lv == active_level:
+                btn.config(bg=ACCENT, fg=WHITE, relief=tk.SUNKEN)
+            else:
+                btn.config(bg="#2b313c", fg=TEXT, relief=tk.FLAT)
+
+        entry = DBV_LEVELS[active_level - 1]
+        desc_str = f" {entry['desc']}" if entry["desc"] else ""
+        self.dbv_status_label.config(
+            text=f"第 {active_level} 檔 (0x{entry['data0']:02X}, 0x{entry['data1']:02X}){desc_str}"
+        )
+
     # ---------- 自動輪播 ----------
     def _cancel_auto(self):
         if self._auto_job is not None:
@@ -428,6 +862,8 @@ class FDFullscreenApp:
         self.auto_play = bool(on)
         self._update_play_ui()
         self._schedule_next()
+        status_txt = f"▶ 開始自動輪播 ({self.interval_ms/1000:g} 秒/張)" if self.auto_play else "❚❚ 已暫停自動輪播"
+        self.show_osd(status_txt, duration_ms=1200, fg="#5fd38d" if self.auto_play else MUTED)
 
     def toggle_auto_play(self, event=None):
         self.set_auto_play(not self.auto_play)
@@ -461,6 +897,7 @@ class FDFullscreenApp:
                                      width=self.panel_w, height=self.panel_h)
             self.control_frame.lift()
         self.is_panel_visible = not self.is_panel_visible
+        return "break"
 
     def show_panel(self):
         if not self.is_panel_visible:
@@ -484,10 +921,11 @@ class FDFullscreenApp:
 
     def toggle_fullscreen(self, event=None):
         self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen"))
+        return "break"
 
     def step_pattern(self, direction):
         if not self.patterns:
-            return
+            return "break"
         cur_idx = None
         if self.current_filename:
             for i, (_, fname, _) in enumerate(self.patterns):
@@ -495,11 +933,13 @@ class FDFullscreenApp:
                     cur_idx = i
                     break
         if cur_idx is None:
-            # 目前顯示的圖不在 S06 輪播清單內：往後從第一張開始，往前從最後一張開始
             next_idx = 0 if direction > 0 else len(self.patterns) - 1
         else:
             next_idx = (cur_idx + direction) % len(self.patterns)
-        self.show_bmp(self.patterns[next_idx][1])
+        fname = self.patterns[next_idx][1]
+        self.show_bmp(fname)
+        self.show_osd(f"◀  {fname}    ({next_idx + 1} / {len(self.patterns)})  ▶", duration_ms=1200, fg="#ffffff")
+        return "break"
 
     def highlight_buttons(self, active_fname):
         active_lower = (active_fname or "").lower()
@@ -568,6 +1008,8 @@ class FDFullscreenApp:
     def on_close(self):
         self._running = False
         self._cancel_auto()
+        with self._dbv_lock:
+            self._dbv_event.set()
         if self.server_sock:
             try:
                 self.server_sock.close()
@@ -598,8 +1040,9 @@ class FDFullscreenApp:
                     conn.settimeout(1)
                     data = conn.recv(1024).decode("utf-8", errors="ignore").strip()
                     parts = data.split()
-                    cmd = data.upper()
-                    if len(parts) >= 2 and parts[0].upper() in ("BMP", "SHOW_BMP"):
+                    cmd = parts[0].upper() if parts else ""
+
+                    if len(parts) >= 2 and cmd in ("BMP", "SHOW_BMP"):
                         self.root.after(0, self.show_external, data.split(maxsplit=1)[1].strip())
                     elif cmd in ("NEXT", "PREV"):
                         self.root.after(0, self.step_pattern, 1 if cmd == "NEXT" else -1)
@@ -609,16 +1052,35 @@ class FDFullscreenApp:
                         self.root.after(0, self.set_auto_play, False)
                     elif cmd in ("TOGGLE", "AUTO"):
                         self.root.after(0, self.toggle_auto_play)
-                    elif len(parts) == 2 and parts[0].upper() == "INTERVAL":
+                    elif len(parts) == 2 and cmd == "INTERVAL":
                         sec = float(parts[1])
                         self.root.after(0, self.set_interval, sec)
+                    elif len(parts) >= 2 and cmd in ("DBV", "BRIGHTNESS", "LEVEL"):
+                        sub = parts[1].upper()
+                        if sub == "UP":
+                            self.root.after(0, self.adjust_brightness, 1)
+                        elif sub == "DOWN":
+                            self.root.after(0, self.adjust_brightness, -1)
+                        else:
+                            try:
+                                lv = int(parts[1])
+                                self.root.after(0, self.set_brightness_level, lv)
+                            except ValueError:
+                                conn.sendall(b"ERR\n")
+                                continue
+                    elif cmd in ("DBV_UP", "BRIGHT_UP"):
+                        self.root.after(0, self.adjust_brightness, 1)
+                    elif cmd in ("DBV_DOWN", "BRIGHT_DOWN"):
+                        self.root.after(0, self.adjust_brightness, -1)
+                    elif cmd in ("PANEL_ON", "BAR_ON", "SHOW_BAR"):
+                        self.root.after(0, self.show_panel)
+                    elif cmd in ("PANEL_OFF", "BAR_OFF", "HIDE_BAR"):
+                        self.root.after(0, self.hide_panel)
+                    elif cmd in ("PANEL_TOGGLE", "BAR_TOGGLE", "TOGGLE_BAR"):
+                        self.root.after(0, self.toggle_panel)
                     elif len(parts) == 1 and self.resolve(parts[0]):
                         self.root.after(0, self.show_external, parts[0])
-                    elif cmd == "PANEL_ON":
-                        self.root.after(0, self.show_panel)
-                    elif data.upper() == "PANEL_OFF":
-                        self.root.after(0, self.hide_panel)
-                    elif data.upper() == "QUIT":
+                    elif cmd == "QUIT":
                         self.root.after(0, self.on_close)
                     else:
                         conn.sendall(b"ERR\n")
@@ -647,10 +1109,14 @@ def try_send(msg, host="127.0.0.1", port=DEFAULT_PORT):
 if __name__ == "__main__":
     # 命令列參數說明見檔案開頭註解
     argv = sys.argv[1:]
-    show_panel_flag = "--show-panel" in argv
-    hide_panel = not show_panel_flag
-    no_auto = "--no-auto" in argv
+    show_panel_flag = any(a in argv for a in ("--show-panel", "--show-bar", "--bar"))
+    hide_panel = not show_panel_flag  # bar 預設關閉
+    auto_flag = any(a in argv for a in ("--auto", "--play"))
+    no_auto_flag = "--no-auto" in argv
+    auto_play = auto_flag and not no_auto_flag
     interval_sec = AUTO_PLAY_INTERVAL_SEC
+    initial_level = 1
+    invert_brightness = any(a in argv for a in ("--invert", "--invert-brightness"))
     bmp_target = None
 
     rest = []
@@ -664,26 +1130,40 @@ if __name__ == "__main__":
                 print(f"[FD_viewer] --interval 需為秒數，忽略：{argv[i + 1]}")
             i += 2
             continue
+        if a in ("--level", "-l", "--dbv") and i + 1 < len(argv):
+            try:
+                initial_level = int(argv[i + 1])
+            except ValueError:
+                print(f"[FD_viewer] --level 需為 1~6，忽略：{argv[i + 1]}")
+            i += 2
+            continue
         if a in ("--bmp", "-bmp", "-B", "-b") and i + 1 < len(argv):
             bmp_target = argv[i + 1]
             i += 2
             continue
-        if a in ("--hide-panel", "--show-panel", "--no-auto"):
+        if a in ("--hide-panel", "--show-panel", "--show-bar", "--hide-bar", "--bar",
+                 "--no-auto", "--auto", "--play", "--invert", "--invert-brightness"):
             i += 1
             continue
         rest.append(a)
         i += 1
+
     if bmp_target is None and rest and not rest[0].startswith("-"):
         bmp_target = rest[0]
 
+    # IPC 轉發：若已有執行中的 viewer.py，直接送出指令並離開
     if bmp_target and try_send(f"BMP {bmp_target}"):
         sys.exit(0)
 
-    # 未指定圖檔：從 S06 第一張開始自動輪播；有指定圖檔：停在該圖
-    auto_play = AUTO_PLAY_DEFAULT and not no_auto and not bmp_target
-
     root = tk.Tk()
-    app = FDFullscreenApp(root, initial_target=bmp_target, hide_panel=hide_panel,
-                          auto_play=auto_play, interval_sec=interval_sec)
+    app = FDFullscreenApp(
+        root,
+        initial_target=bmp_target,
+        hide_panel=hide_panel,
+        auto_play=auto_play,
+        interval_sec=interval_sec,
+        initial_level=initial_level,
+        invert_brightness=invert_brightness,
+    )
     app.start_ipc_server()
     root.mainloop()
