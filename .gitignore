@@ -31,6 +31,7 @@ TestResults.xml
 *.bmp
 !one_SPI/fd/*.bmp
 !one_SPI/fd/S06/*.bmp
+!one_SPI/fd/S06_1036x660/*.bmp
 !one_SPI/test/*.bmp
 *.bin
 !test.bin
