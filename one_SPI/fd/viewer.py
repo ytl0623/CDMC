@@ -5,14 +5,13 @@
 #   python viewer.py --show-cursor    啟動時顯示鼠標 (預設為隱藏)
 #   python viewer.py --auto           開啟自動輪播（預設每 1 秒換一張）
 #   python viewer.py --interval 5     每 5 秒換一張
-#   python viewer.py --level 2        設定啟動亮度為第 2 檔 (1~6)
+#   python viewer.py --level 2        設定啟動亮度為第 2 檔 (1~5)
 #   python viewer.py 11               直接顯示 11.bmp
 #   python viewer.py --show-panel     啟動時顯示控制面板 (亦支援 --show-bar)
 #
 #   鍵盤快捷鍵：
-#     ↑ / ↓          : 調整面板亮度（亮 / 暗，檔位 1 ~ 6，參考 branch CW dbv.c）
-#     1 ~ 6          : 直接切換至對應亮度檔位 (1: 最亮 ~ 6: 最暗)
 #     ← / →          : 切換上一張 / 下一張圖片 (PageUp / PageDown / [ / ])
+#                      (每張 Pattern 自動套用固定亮度檔位)
 #     空白鍵 (Space) : 播放 / 暫停自動輪播
 #     Ctrl / Tab / b : 顯示 / 隱藏控制 bar (預設關閉)
 #     c              : 切換顯示 / 隱藏鼠標 (預設隱藏)
@@ -57,15 +56,14 @@ AUTO_PLAY_INTERVAL_SEC = 1.0
 
 
 # ==============================================================================
-# DBV 亮度控制 (參考 branch CW 的 dbv.c)
+# DBV 亮度控制 (每張 Pattern 固定檔位)
 #
-# 檔位 1~6 設定表：
-#   第 1 檔: 0xD6, 0x85 (最亮)
-#   第 2 檔: 0xD6, 0x3E
-#   第 3 檔: 0xD6, 0x15
-#   第 4 檔: 0xD6, 0x09
-#   第 5 檔: 0xD6, 0x04
-#   第 6 檔: 0xD6, 0x02 (最暗)
+# 檔位 1~5 設定表：
+#   第 1 檔: 0xD6, 0x85 -> 2000 nits (Pattern: 13, 14, 15, 16, 17)
+#   第 2 檔: 0xD6, 0x3E -> 800 nits  (Pattern: 1~12, 18, 19, 20, 30)
+#   第 3 檔: 0xD6, 0x15 -> 500 nits  (目前無)
+#   第 4 檔: 0xD6, 0x09 -> 200 nits  (目前無)
+#   第 5 檔: 0xD6, 0x02 -> 100 nits  (Pattern: 21~29)
 #
 # 寫入方式：
 #   write(0xFE, 0x62)
@@ -76,14 +74,41 @@ AUTO_PLAY_INTERVAL_SEC = 1.0
 # ==============================================================================
 
 DBV_LEVELS = [
-    {"level": 1, "data0": 0xD6, "data1": 0x85, "desc": "最亮"},
-    {"level": 2, "data0": 0xD6, "data1": 0x3E, "desc": ""},
-    {"level": 3, "data0": 0xD6, "data1": 0x15, "desc": ""},
-    {"level": 4, "data0": 0xD6, "data1": 0x09, "desc": ""},
-    {"level": 5, "data0": 0xD6, "data1": 0x04, "desc": ""},
-    {"level": 6, "data0": 0xD6, "data1": 0x02, "desc": "最暗"},
+    {"level": 1, "data0": 0xD6, "data1": 0x85, "nits": "2000 nits", "desc": "13~17"},
+    {"level": 2, "data0": 0xD6, "data1": 0x3E, "nits": "800 nits", "desc": "1~12, 18~20, 30"},
+    {"level": 3, "data0": 0xD6, "data1": 0x15, "nits": "500 nits", "desc": ""},
+    {"level": 4, "data0": 0xD6, "data1": 0x09, "nits": "200 nits", "desc": ""},
+    {"level": 5, "data0": 0xD6, "data1": 0x02, "nits": "100 nits", "desc": "21~29"},
 ]
 LEVEL_COUNT = len(DBV_LEVELS)
+
+# 每一張 Pattern 固定檔位對照表
+PATTERN_GEAR_MAP = {
+    # 第 1 檔 0xD6, 0x85: 13 14 15 16 17
+    13: 1, 14: 1, 15: 1, 16: 1, 17: 1,
+    # 第 2 檔 0xD6, 0x3E: 1 2 3 4 5 6 7 8 9 10 11 12 18 19 20 30
+    1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2, 11: 2, 12: 2,
+    18: 2, 19: 2, 20: 2, 30: 2,
+    # 第 3 檔 0xD6, 0x15: (目前無)
+    # 第 4 檔 0xD6, 0x09: (目前無)
+    # 第 5 檔 0xD6, 0x02: 21 22 23 24 25 26 27 28 29
+    21: 5, 22: 5, 23: 5, 24: 5, 25: 5, 26: 5, 27: 5, 28: 5, 29: 5,
+}
+
+
+def get_pattern_level(target, default=2):
+    """依 Pattern 檔名或編號取得其對應的固定檔位 (1~5)"""
+    if not target:
+        return default
+    base = os.path.basename(str(target))
+    stem = os.path.splitext(base)[0]
+    if stem.isdigit():
+        return PATTERN_GEAR_MAP.get(int(stem), default)
+    m = re.search(r"(\d+)", stem)
+    if m:
+        return PATTERN_GEAR_MAP.get(int(m.group(1)), default)
+    return default
+
 
 
 class FT4222DirectDriver:
@@ -537,7 +562,7 @@ class FDFullscreenApp:
         self.current_bmp_photo = None
         self.current_filename = None
 
-        # 亮度控制狀態 (1 ~ 6 檔，參考 branch CW dbv.c)
+        # 亮度控制狀態 (依 Pattern 固定 1 ~ 4 檔)
         self.brightness_level = max(1, min(LEVEL_COUNT, int(initial_level)))
         self.invert_brightness = bool(invert_brightness)
         self.dbv = DBVController(one_spi_dir=self.one_spi_dir)
@@ -545,6 +570,8 @@ class FDFullscreenApp:
         # 非同步 DBV 寫入背景線程
         self._dbv_lock = threading.Lock()
         self._pending_dbv_level = None
+        self._last_hardware_level = None
+        self._force_dbv = False
         self._dbv_event = threading.Event()
         self._dbv_thread = threading.Thread(target=self._dbv_worker, daemon=True)
         self._dbv_thread.start()
@@ -570,7 +597,7 @@ class FDFullscreenApp:
         self.root.bind("<c>", self.toggle_cursor)
         self.root.bind("<C>", self.toggle_cursor)
 
-        # 鍵盤左右切換圖片
+        # 鍵盤左右切換圖片 (單純用左右方向鍵切換 Pattern)
         self.root.bind("<Left>", lambda e: self.step_pattern(-1))
         self.root.bind("<Right>", lambda e: self.step_pattern(1))
         self.root.bind("<Prior>", lambda e: self.step_pattern(-1))
@@ -578,14 +605,9 @@ class FDFullscreenApp:
         self.root.bind("<bracketleft>", lambda e: self.step_pattern(-1))
         self.root.bind("<bracketright>", lambda e: self.step_pattern(1))
 
-        # 鍵盤上下調整亮暗 (Up: 亮, Down: 暗)
-        self.root.bind("<Up>", lambda e: self.adjust_brightness(1))
-        self.root.bind("<Down>", lambda e: self.adjust_brightness(-1))
-
-        # 數字鍵 1~6 直接切換至對應檔位
-        for k in range(1, 7):
-            self.root.bind(str(k), lambda e, lv=k: self.set_brightness_level(lv))
-            self.root.bind(f"<KP_{k}>", lambda e, lv=k: self.set_brightness_level(lv))
+        # 上下方向鍵不切換亮度，予以屏蔽 (避免焦點切換)
+        self.root.bind("<Up>", lambda e: "break")
+        self.root.bind("<Down>", lambda e: "break")
 
         self.root.bind("<space>", self.toggle_auto_play)
 
@@ -627,11 +649,13 @@ class FDFullscreenApp:
         else:
             self.set_cursor_visible(True)
 
-        # 初始化套用亮度
-        self.set_brightness_level(self.brightness_level, user_triggered=False)
-
         if not initial_target and self.patterns:
             initial_target = self.patterns[0][1]
+
+        # 依初始圖片設定並套用對應的固定檔位
+        init_level = get_pattern_level(initial_target) if initial_target else self.brightness_level
+        self.set_brightness_level(init_level, user_triggered=False, force=True)
+
         if initial_target:
             self.show_bmp(initial_target)
         else:
@@ -697,10 +721,10 @@ class FDFullscreenApp:
                                      font=("Consolas", 12, "bold"))
         self.preview_text.pack(expand=True)
 
-        # ----- DBV 亮度檔位控制 (參考 branch CW dbv.c) -----
+        # ----- DBV 亮度檔位 (依 Pattern 固定檔位) -----
         dbv_section = tk.Frame(body, bg=PANEL)
         dbv_section.pack(fill=tk.X, pady=(0, 4))
-        tk.Label(dbv_section, text="DBV 亮度檔位 (鍵盤 ↑ 亮 / ↓ 暗，1~6)",
+        tk.Label(dbv_section, text="DBV 亮度檔位 (依 Pattern 固定檔位)",
                  bg=PANEL, fg=MUTED,
                  font=("TkDefaultFont", 9, "bold")).pack(side=tk.LEFT)
         self.dbv_status_label = tk.Label(dbv_section, text="", bg=PANEL, fg="#5fd38d",
@@ -715,11 +739,13 @@ class FDFullscreenApp:
         self.dbv_buttons = {}
         for entry in DBV_LEVELS:
             lv = entry["level"]
-            lbl = f"{lv}"
-            if entry["desc"]:
-                lbl = f"{lv} ({entry['desc']})"
-            b = self._button(dbv_grid, lbl, lambda l=lv: self.set_brightness_level(l))
+            nits_val = entry.get("nits")
+            lbl = f"{nits_val}" if nits_val else f"第 {lv} 檔"
+            b = self._button(dbv_grid, lbl, lambda l=lv: self.set_brightness_level(l, user_triggered=True, force=True))
             b.grid(row=0, column=lv - 1, sticky="ew", padx=2, pady=2)
+            desc_str = f"Pattern: {entry['desc']}" if entry.get("desc") else "無 Pattern"
+            title_str = f"第 {lv} 檔 ({nits_val})" if nits_val else f"第 {lv} 檔"
+            Tooltip(b, f"{title_str}: 0x{entry['data0']:02X}, 0x{entry['data1']:02X}\n{desc_str}")
             self.dbv_buttons[lv] = b
 
         # ----- 圖片清單 -----
@@ -745,6 +771,11 @@ class FDFullscreenApp:
                 b = self._button(grid, label, lambda f=fname: self.show_bmp(f))
                 b.grid(row=i // BUTTON_COLS, column=i % BUTTON_COLS,
                        sticky="ew", padx=2, pady=2)
+                pat_lv = get_pattern_level(fname)
+                pat_entry = DBV_LEVELS[pat_lv - 1]
+                pat_nits = pat_entry.get("nits")
+                pat_bright_str = f"{pat_nits}" if pat_nits else f"第 {pat_lv} 檔"
+                Tooltip(b, f"Pattern {label} ({fname})\n亮度：{pat_bright_str} (0x{pat_entry['data0']:02X}, 0x{pat_entry['data1']:02X})")
                 self.pattern_buttons[fname.lower()] = b
 
         bottom_row = tk.Frame(body, bg=PANEL)
@@ -797,7 +828,7 @@ class FDFullscreenApp:
         self._osd_job = None
         self.osd_label.place_forget()
 
-    # ---------- 亮度檔位控制 (參考 branch CW dbv.c) ----------
+    # ---------- 亮度檔位控制 (每張 Pattern 固定檔位) ----------
     def _dbv_worker(self):
         while self._running:
             self._dbv_event.wait(timeout=0.2)
@@ -805,35 +836,48 @@ class FDFullscreenApp:
                 break
             with self._dbv_lock:
                 target = self._pending_dbv_level
+                force = self._force_dbv
                 self._pending_dbv_level = None
+                self._force_dbv = False
                 self._dbv_event.clear()
             if target is not None:
-                self.dbv.apply_level(target)
+                if force or (target != self._last_hardware_level):
+                    if self.dbv.apply_level(target):
+                        self._last_hardware_level = target
 
-    def set_brightness_level(self, level, user_triggered=True):
+    def set_brightness_level(self, level, user_triggered=False, force=False):
         level = max(1, min(LEVEL_COUNT, int(level)))
         self.brightness_level = level
         self.highlight_dbv_buttons(level)
 
         entry = DBV_LEVELS[level - 1]
-        desc_txt = f"  {entry['desc']}" if entry["desc"] else ""
-        icon = "🔆" if level <= 3 else "🔅"
-        msg = f"{icon}  亮度: 第 {level} 檔 (0x{entry['data0']:02X}, 0x{entry['data1']:02X}){desc_txt}"
-
+        desc_txt = f"  ({entry['desc']})" if entry.get("desc") else ""
+        icon = "🔆" if level <= 2 else "🔅"
+        nits_val = entry.get("nits")
         if user_triggered:
-            self.show_osd(msg, duration_ms=1500, fg="#5fd38d")
+            fname = getattr(self, "current_filename", None)
+            if fname and nits_val:
+                msg = f"{fname} | {nits_val}"
+            elif nits_val:
+                msg = f"{nits_val}"
+            else:
+                msg = f"第 {level} 檔"
+            self.show_osd(msg, duration_ms=1500, fg="#ffffff")
 
-        # 排入非同步硬體寫入佇列
+        # 排入非同步硬體寫入佇列 (若硬體已在該檔位且非強制則略過重複寫入)
         with self._dbv_lock:
-            self._pending_dbv_level = level
-            self._dbv_event.set()
+            if force:
+                self._force_dbv = True
+            if force or (self._last_hardware_level != level):
+                self._pending_dbv_level = level
+                self._dbv_event.set()
 
         return "break"
 
     def adjust_brightness(self, step):
         """
         step > 0: 變亮 (往第 1 檔最亮方向調整)
-        step < 0: 變暗 (往第 6 檔最暗方向調整)
+        step < 0: 變暗 (往第 4 檔最暗方向調整)
         若啟用 invert_brightness: 反轉方向
         """
         if self.invert_brightness:
@@ -842,7 +886,7 @@ class FDFullscreenApp:
             target = max(1, self.brightness_level - 1)
         else:
             target = min(LEVEL_COUNT, self.brightness_level + 1)
-        return self.set_brightness_level(target, user_triggered=True)
+        return self.set_brightness_level(target, user_triggered=True, force=True)
 
     def highlight_dbv_buttons(self, active_level):
         for lv, btn in self.dbv_buttons.items():
@@ -852,9 +896,10 @@ class FDFullscreenApp:
                 btn.config(bg="#2b313c", fg=TEXT, relief=tk.FLAT)
 
         entry = DBV_LEVELS[active_level - 1]
-        desc_str = f" {entry['desc']}" if entry["desc"] else ""
+        desc_str = f" [{entry['desc']}]" if entry.get("desc") else ""
+        nits_str = f"{entry['nits']} (第 {active_level} 檔)" if entry.get("nits") else f"第 {active_level} 檔"
         self.dbv_status_label.config(
-            text=f"第 {active_level} 檔 (0x{entry['data0']:02X}, 0x{entry['data1']:02X}){desc_str}"
+            text=f"{nits_str} (0x{entry['data0']:02X}, 0x{entry['data1']:02X}){desc_str}"
         )
 
     # ---------- 自動輪播 ----------
@@ -905,7 +950,14 @@ class FDFullscreenApp:
     def show_external(self, target):
         """外部（命令列 / IPC）指定特定圖片：暫停輪播，停在該圖"""
         self.set_auto_play(False)
-        return self.show_bmp(target)
+        ok = self.show_bmp(target)
+        if ok and self.current_filename:
+            lv = get_pattern_level(self.current_filename)
+            e = DBV_LEVELS[lv - 1]
+            nits_str = e.get("nits", "")
+            osd_text = f"{self.current_filename} | {nits_str}" if nits_str else self.current_filename
+            self.show_osd(osd_text, duration_ms=1200, fg="#ffffff")
+        return ok
 
     def on_drag_start(self, event):
         self.drag_start_x, self.drag_start_y = event.x, event.y
@@ -987,7 +1039,11 @@ class FDFullscreenApp:
             next_idx = (cur_idx + direction) % len(self.patterns)
         fname = self.patterns[next_idx][1]
         self.show_bmp(fname)
-        self.show_osd(f"◀  {fname}    ({next_idx + 1} / {len(self.patterns)})  ▶", duration_ms=1200, fg="#ffffff")
+        level = get_pattern_level(fname)
+        entry = DBV_LEVELS[level - 1]
+        nits_str = entry.get("nits", "")
+        osd_text = f"{fname} | {nits_str}" if nits_str else fname
+        self.show_osd(osd_text, duration_ms=1200, fg="#ffffff")
         return "break"
 
     def highlight_buttons(self, active_fname):
@@ -1048,7 +1104,16 @@ class FDFullscreenApp:
 
             self.update_preview_banner(fname)
             self.highlight_buttons(fname)
-            self.info_label.config(text=f"BMP  {fname}    {w} × {h}{idx_str}")
+
+            # 自動套用該 Pattern 的固定亮度檔位
+            pat_level = get_pattern_level(fname)
+            self.set_brightness_level(pat_level, user_triggered=False)
+
+            entry = DBV_LEVELS[pat_level - 1]
+            nits_txt = f"    |    {entry['nits']}" if entry.get("nits") else f"    |    第 {pat_level} 檔"
+            self.info_label.config(
+                text=f"BMP  {fname}    {w} × {h}{idx_str}{nits_txt}"
+            )
             return True
         except Exception as e:
             self.info_label.config(text=f"BMP 載入失敗：{e}")
@@ -1233,7 +1298,7 @@ if __name__ == "__main__":
                 level_specified = int(argv[i + 1])
                 initial_level = level_specified
             except ValueError:
-                print(f"[FD_viewer] --level 需為 1~6，忽略：{argv[i + 1]}")
+                print(f"[FD_viewer] --level 需為 1~5，忽略：{argv[i + 1]}")
             i += 2
             continue
         if a in ("--bmp", "-bmp", "-B", "-b") and i + 1 < len(argv):
