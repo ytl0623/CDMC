@@ -258,17 +258,26 @@ static bool StitchAndSave(const std::string& outDir, const PanelMaps& left, cons
                     size_t dstIdx = (static_cast<size_t>(y) * outW + x) * 3;
                     if (x < 660) {
                         // 上面面板: 順時針旋轉 90° (src_x = y, src_y = 659 - x)
-                        int sx = y;
-                        int sy = 659 - x;
+                        // int sx = y;
+                        // int sy = 659 - x;
+                        int sx = 1035 - y;
+                        int sy = x;
+                        
                         size_t srcIdx = (static_cast<size_t>(sy) * left.cols + sx) * 3;
                         combined[dstIdx + 0] = srcL[srcIdx + 0];
                         combined[dstIdx + 1] = srcL[srcIdx + 1];
                         combined[dstIdx + 2] = srcL[srcIdx + 2];
                     } else {
                         // 下面面板: 順時針旋轉 270° (src_x = 1035 - y, src_y = x - 660)
+                        // int c = x - 660;
+                        // int sx = 1035 - y;
+                        // int sy = c;
+
+
                         int c = x - 660;
-                        int sx = 1035 - y;
-                        int sy = c;
+                        int sx = y;
+                        int sy = 659 - c;
+
                         size_t srcIdx = (static_cast<size_t>(sy) * right.cols + sx) * 3;
                         combined[dstIdx + 0] = srcR[srcIdx + 0];
                         combined[dstIdx + 1] = srcR[srcIdx + 1];
@@ -278,6 +287,7 @@ static bool StitchAndSave(const std::string& outDir, const PanelMaps& left, cons
             }
 
             std::string filename = outDir + "/" + CH_NAMES[ch] + std::to_string(LEVELS[lv]) + ".bmp";
+
             if (!WriteBMP24(filename, outW, outH, combined.data())) {
                 std::cerr << "[ERROR] Failed to write BMP: " << filename << "\n";
                 return false;

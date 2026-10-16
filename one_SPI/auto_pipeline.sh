@@ -4,12 +4,28 @@
 
 set -e
 
-CDMC_DIR="/home/auo/Desktop/CDMC/one_SPI"
+# 定位腳本所在目錄與日誌檔路徑
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" &> /dev/null && pwd)
+[ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="/home/auo/Desktop/CDMC/one_SPI"
+CDMC_DIR="${SCRIPT_DIR}"
 DEMO_DIR="/home/auo/Desktop/Demo/X11_GPU_to_DP"
 CONFIG_FILE="${DEMO_DIR}/config.csv"
 CONVERT_BIN="${CDMC_DIR}/bin_to_demura_bmp"
+LOG_FILE="${CDMC_DIR}/auto_pipeline.log"
 
-LOG_PREFIX="[AutoPipeline $(date +'%T')]"
+# 支援 -a / --append 參數累加日誌，預設為每次執行重新輸出
+TEE_OPT=""
+for arg in "$@"; do
+    if [ "$arg" = "-a" ] || [ "$arg" = "--append" ]; then
+        TEE_OPT="-a"
+    fi
+done
+
+# 將後續所有輸出（stdout 與 stderr）同時輸出至終端與 auto_pipeline.log
+exec > >(tee $TEE_OPT "$LOG_FILE") 2>&1
+chmod 666 "$LOG_FILE" 2>/dev/null || true
+
+LOG_PREFIX="[AutoPipeline $(date +'%Y-%m-%d %T')]"
 
 PIPELINE_SUCCESS=0
 

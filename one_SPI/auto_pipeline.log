@@ -1,0 +1,69 @@
+[AutoPipeline 2026-10-16 14:46:44] === 啟動跨目錄自動化校正流程 ===
+[AutoPipeline 2026-10-16 14:46:44] 偵測到面板目標解析度: 1320 x 1036
+[AutoPipeline 2026-10-16 14:46:44] [雙片模式 1320x1036] 執行 SPI 平行讀取雙面板 Flash...
+
+=== Panel 對照 (依內建埠位表) ===
+  [0] LEFT   usb=1-2.1     base=0x00001040 A=0x00001041 B=0x00001042 OK
+  [1] RIGHT  usb=1-2.3     base=0x00001050 A=0x00001051 B=0x00001052 OK
+
+--- 目前掃到的 FT4222 ---
+  usb=1-2.3     base=0x00001050 A=Y B=Y 
+  usb=1-2.1     base=0x00001040 A=Y B=Y 
+
+
+=== 啟動平行讀取 (2 片 Flash 同時執行) ===
+[LEFT] 開始讀取 usb=1-2.1 (長度: 4621936 bytes, 輸出: test_LEFT.bin)
+[RIGHT] 開始讀取 usb=1-2.3 (長度: 4621936 bytes, 輸出: test_RIGHT.bin)
+[LEFT] QSPI 讀取進度:   0.7% [Addr: 0x000000]
+[RIGHT] QSPI 讀取進度:   0.7% [Addr: 0x000000]
+[LEFT] QSPI 讀取進度:  12.1% [Addr: 0x080000]
+[RIGHT] QSPI 讀取進度:  12.1% [Addr: 0x080000]
+[LEFT] QSPI 讀取進度:  23.4% [Addr: 0x100000]
+[RIGHT] QSPI 讀取進度:  23.4% [Addr: 0x100000]
+[LEFT] QSPI 讀取進度:  34.7% [Addr: 0x180000]
+[RIGHT] QSPI 讀取進度:  34.7% [Addr: 0x180000]
+[LEFT] QSPI 讀取進度:  46.1% [Addr: 0x200000]
+[RIGHT] QSPI 讀取進度:  46.1% [Addr: 0x200000]
+[LEFT] QSPI 讀取進度:  57.4% [Addr: 0x280000]
+[RIGHT] QSPI 讀取進度:  57.4% [Addr: 0x280000]
+[LEFT] QSPI 讀取進度:  68.8% [Addr: 0x300000]
+[RIGHT] QSPI 讀取進度:  68.8% [Addr: 0x300000]
+[LEFT] QSPI 讀取進度:  80.1% [Addr: 0x380000]
+[RIGHT] QSPI 讀取進度:  80.1% [Addr: 0x380000]
+[LEFT] QSPI 讀取進度:  91.5% [Addr: 0x400000]
+[RIGHT] QSPI 讀取進度:  91.5% [Addr: 0x400000]
+[LEFT] QSPI 讀取進度: 100.0% [Addr: 0x468000]
+[RIGHT] QSPI 讀取進度: 100.0% [Addr: 0x468000]
+[LEFT] 已同步更新相容檔案: test.bin
+[LEFT] ---------------- 總結 ----------------
+[LEFT] 輸出檔案     : test_LEFT.bin
+[LEFT] 寫入檔案大小 : 4621932 Bytes
+[LEFT] 讀取耗時     : 1.849 秒
+[LEFT] 平均速度     : 2440.93 KB/s
+[LEFT] 計算 Checksum: 0x1D302279 (QSPI 資料累加)
+[LEFT] 回讀 Checksum: 0x1D302279 (Single SPI 0x03 驗證: OK)
+[LEFT] 讀取狀態     : [ PASS ]
+[LEFT] --------------------------------------
+[RIGHT] ---------------- 總結 ----------------
+[RIGHT] 輸出檔案     : test_RIGHT.bin
+[RIGHT] 寫入檔案大小 : 4621932 Bytes
+[RIGHT] 讀取耗時     : 1.853 秒
+[RIGHT] 平均速度     : 2435.21 KB/s
+[RIGHT] 計算 Checksum: 0x1D5E4479 (QSPI 資料累加)
+[RIGHT] 回讀 Checksum: 0x1D5E4479 (Single SPI 0x03 驗證: OK)
+[RIGHT] 讀取狀態     : [ PASS ]
+[RIGHT] --------------------------------------
+
+=== 平行讀取完成, 總耗時: 1.853679 秒 (1853.679 ms) ===
+
+==============================================
+全部 panel 讀取與 Checksum 驗證成功。
+操作完成, 設備已關閉, 程式總執行時間: 1.887691 秒 (1887.691 ms)。
+[AutoPipeline 2026-10-16 14:46:44] 開始解析 BIN 並執行 90°/270° 旋轉拼接產出 28 張補償圖...
+[OK] 28 stitched 1320x1036 BMPs (R, G, B, W) saved to /home/auo/Desktop/Demo/X11_GPU_to_DP/combined
+[AutoPipeline 2026-10-16 14:46:44] 更新 config.csv 的 demura_bmp_folder_path -> /home/auo/Desktop/Demo/X11_GPU_to_DP/combined
+[AutoPipeline 2026-10-16 14:46:44] 啟動 ./run_demo.sh ...
+[AutoPipeline 2026-10-16 14:46:44] === 自動化校正流程已成功完成並啟動主程式 ===
+[啟動腳本] 已成功切換工作目錄至: /home/auo/Desktop/Demo/X11_GPU_to_DP
+[啟動腳本] 準備啟動主程式...
+./run_demo.sh: line 13:  2261 Aborted                 sudo ./X11_GPU_cal_DP_module config.csv > demo.log 2>&1

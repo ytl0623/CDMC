@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-#   python viewer.py                  全螢幕檢視圖片（bar 預設關閉，由鍵盤切換）
+#   python viewer.py                  全螢幕檢視圖片（bar 預設關閉，由鍵盤切換；鼠標預設隱藏）
+#   python viewer.py --show-cursor    啟動時顯示鼠標 (預設為隱藏)
 #   python viewer.py --auto           開啟自動輪播（預設每 1 秒換一張）
 #   python viewer.py --interval 5     每 5 秒換一張
 #   python viewer.py --level 2        設定啟動亮度為第 2 檔 (1~6)
@@ -14,6 +15,7 @@
 #     ← / →          : 切換上一張 / 下一張圖片 (PageUp / PageDown / [ / ])
 #     空白鍵 (Space) : 播放 / 暫停自動輪播
 #     Ctrl / Tab / b : 顯示 / 隱藏控制 bar (預設關閉)
+#     c              : 切換顯示 / 隱藏鼠標 (預設隱藏)
 #     F11            : 切換全螢幕
 #     Esc / q        : 離開
 #
@@ -28,6 +30,11 @@ import threading
 import time
 import subprocess
 import ctypes
+
+# 確保動態函式庫路徑 (libft4222.so, libftd2xx.so)
+_one_spi_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _one_spi_dir not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = f"{_one_spi_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}".rstrip(":")
 
 DEFAULT_PORT = 18888
 
@@ -95,6 +102,7 @@ class FT4222DirectDriver:
         d2xx_lib = None
         ft4222_lib = None
 
+        rtld_mode = getattr(ctypes, "RTLD_GLOBAL", None)
         for d in search_dirs:
             if not d or not os.path.isdir(d):
                 continue
@@ -102,7 +110,7 @@ class FT4222DirectDriver:
                 p = os.path.join(d, name)
                 if os.path.isfile(p):
                     try:
-                        d2xx_lib = ctypes.CDLL(p)
+                        d2xx_lib = ctypes.CDLL(p, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(p)
                         break
                     except Exception:
                         pass
@@ -110,7 +118,7 @@ class FT4222DirectDriver:
                 p = os.path.join(d, name)
                 if os.path.isfile(p):
                     try:
-                        ft4222_lib = ctypes.CDLL(p)
+                        ft4222_lib = ctypes.CDLL(p, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(p)
                         break
                     except Exception:
                         pass
@@ -120,7 +128,7 @@ class FT4222DirectDriver:
         if not d2xx_lib:
             for name in ["ftd2xx", "libftd2xx.so"]:
                 try:
-                    d2xx_lib = ctypes.CDLL(name)
+                    d2xx_lib = ctypes.CDLL(name, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(name)
                     break
                 except Exception:
                     pass
@@ -128,7 +136,7 @@ class FT4222DirectDriver:
         if not ft4222_lib:
             for name in ["ft4222", "libft4222.so"]:
                 try:
-                    ft4222_lib = ctypes.CDLL(name)
+                    ft4222_lib = ctypes.CDLL(name, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(name)
                     break
                 except Exception:
                     pass
@@ -284,7 +292,9 @@ class DBVController:
             except Exception as e:
                 print(f"[DBV] Direct FT4222 異常: {e}", file=sys.stderr)
 
-        # 2. 嘗試呼叫 dbv 執行檔
+        # 2. 嘗試呼叫 dbv 執行檔 (設定 cwd 與 LD_LIBRARY_PATH)
+        sub_env = dict(os.environ)
+        sub_env["LD_LIBRARY_PATH"] = f"{self.one_spi_dir}:{sub_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
         dbv_candidates = [
             os.path.join(self.one_spi_dir, "dbv"),
             "/home/auo/Desktop/CDMC/one_SPI/dbv",
@@ -294,22 +304,30 @@ class DBVController:
             if os.path.isfile(dbv_path) and os.access(dbv_path, os.X_OK):
                 try:
                     res = subprocess.run([dbv_path, "--set", str(level)],
-                                         capture_output=True, text=True, timeout=2.0)
+                                         cwd=self.one_spi_dir, env=sub_env,
+                                         capture_output=True, text=True, timeout=3.0)
                     if res.returncode == 0:
-                        print(f"[DBV] 執行檔套用成功: {res.stdout.strip()}")
+                        print(f"[DBV] 執行檔套用成功: {res.stdout.strip()}", flush=True)
                         return True
-                    # 嘗試 sudo -n
+                    else:
+                        err_out = (res.stderr or res.stdout or "").strip()
+                        print(f"[DBV] 執行檔返回碼 {res.returncode}: {err_out}", file=sys.stderr, flush=True)
+                except Exception as e:
+                    print(f"[DBV] 呼叫執行檔異常: {e}", file=sys.stderr, flush=True)
+
+                try:
                     res = subprocess.run(["sudo", "-n", dbv_path, "--set", str(level)],
-                                         capture_output=True, text=True, timeout=2.0)
+                                         cwd=self.one_spi_dir, env=sub_env,
+                                         capture_output=True, text=True, timeout=3.0)
                     if res.returncode == 0:
-                        print(f"[DBV] sudo 執行檔套用成功: {res.stdout.strip()}")
+                        print(f"[DBV] sudo 執行檔套用成功: {res.stdout.strip()}", flush=True)
                         return True
                 except Exception:
                     pass
 
         # 3. 模擬 / 無硬體連接時記錄輸出
-        print(f"[DBV] 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{desc}")
-        return True
+        print(f"[DBV 警告] 硬體無法套用亮度(Direct/dbv 皆失敗)，僅記錄: 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{desc}", file=sys.stderr, flush=True)
+        return False
 
 
 def get_fd_dir():
@@ -499,8 +517,10 @@ class FDFullscreenApp:
 
     def __init__(self, root, initial_target=None, hide_panel=True,
                  auto_play=AUTO_PLAY_DEFAULT, interval_sec=AUTO_PLAY_INTERVAL_SEC,
-                 initial_level=1, invert_brightness=False):
+                 initial_level=1, invert_brightness=False, hide_cursor=True):
         self.root = root
+        self.hide_cursor = bool(hide_cursor)
+        self.cursor_visible = not self.hide_cursor
         self.auto_play = bool(auto_play)
         self.interval_ms = max(200, int(float(interval_sec) * 1000))
         self._auto_job = None
@@ -545,6 +565,10 @@ class FDFullscreenApp:
         self.root.bind("<b>", lambda e: self.toggle_panel())
         self.root.bind("<B>", lambda e: self.toggle_panel())
         self.root.bind("<Tab>", lambda e: self.toggle_panel())
+
+        # 鍵盤切換鼠標顯示 / 隱藏 (c / C)
+        self.root.bind("<c>", self.toggle_cursor)
+        self.root.bind("<C>", self.toggle_cursor)
 
         # 鍵盤左右切換圖片
         self.root.bind("<Left>", lambda e: self.step_pattern(-1))
@@ -598,6 +622,10 @@ class FDFullscreenApp:
             # bar 預設關閉（隱藏控制面板）
             self.control_frame.place_forget()
             self.is_panel_visible = False
+            if self.hide_cursor:
+                self.set_cursor_visible(False)
+        else:
+            self.set_cursor_visible(True)
 
         # 初始化套用亮度
         self.set_brightness_level(self.brightness_level, user_triggered=False)
@@ -888,14 +916,32 @@ class FDFullscreenApp:
         self.panel_x, self.panel_y = x, y
         self.control_frame.place(x=x, y=y)
 
+    def set_cursor_visible(self, visible):
+        self.cursor_visible = bool(visible)
+        cur = "" if self.cursor_visible else "none"
+        for target in (self.root, self.image_label):
+            try:
+                target.config(cursor=cur)
+            except Exception:
+                pass
+
+    def toggle_cursor(self, event=None):
+        self.set_cursor_visible(not self.cursor_visible)
+        status = "顯示" if self.cursor_visible else "隱藏"
+        self.show_osd(f"鼠標：{status}", duration_ms=1200)
+        return "break"
+
     def toggle_panel(self, event=None):
         if self.is_panel_visible:
             self.panel_x, self.panel_y = self.control_frame.winfo_x(), self.control_frame.winfo_y()
             self.control_frame.place_forget()
+            if self.hide_cursor:
+                self.set_cursor_visible(False)
         else:
             self.control_frame.place(x=self.panel_x, y=self.panel_y,
                                      width=self.panel_w, height=self.panel_h)
             self.control_frame.lift()
+            self.set_cursor_visible(True)
         self.is_panel_visible = not self.is_panel_visible
         return "break"
 
@@ -903,10 +949,13 @@ class FDFullscreenApp:
         if not self.is_panel_visible:
             self.toggle_panel()
         self.control_frame.lift()
+        self.set_cursor_visible(True)
 
     def hide_panel(self):
         if self.is_panel_visible:
             self.toggle_panel()
+        if self.hide_cursor:
+            self.set_cursor_visible(False)
 
     def on_bg_click(self, event=None):
         if not self.is_panel_visible:
@@ -1078,6 +1127,12 @@ class FDFullscreenApp:
                         self.root.after(0, self.hide_panel)
                     elif cmd in ("PANEL_TOGGLE", "BAR_TOGGLE", "TOGGLE_BAR"):
                         self.root.after(0, self.toggle_panel)
+                    elif cmd in ("CURSOR_ON", "CURSOR_SHOW", "SHOW_CURSOR"):
+                        self.root.after(0, self.set_cursor_visible, True)
+                    elif cmd in ("CURSOR_OFF", "CURSOR_HIDE", "HIDE_CURSOR"):
+                        self.root.after(0, self.set_cursor_visible, False)
+                    elif cmd in ("CURSOR_TOGGLE", "TOGGLE_CURSOR"):
+                        self.root.after(0, self.toggle_cursor)
                     elif len(parts) == 1 and self.resolve(parts[0]):
                         self.root.after(0, self.show_external, parts[0])
                     elif cmd == "QUIT":
@@ -1097,6 +1152,44 @@ class FDFullscreenApp:
         threading.Thread(target=worker, daemon=True).start()
 
 
+def ensure_display_env():
+    """在 Linux/X11 環境下，若未設定 $DISPLAY，嘗試自動探測本機 X display 與 Xauthority"""
+    if sys.platform.startswith("win"):
+        return
+    if not os.environ.get("DISPLAY"):
+        found_disp = None
+        x11_dir = "/tmp/.X11-unix"
+        if os.path.isdir(x11_dir):
+            try:
+                for f in sorted(os.listdir(x11_dir)):
+                    if f.startswith("X") and f[1:].isdigit():
+                        found_disp = f":{f[1:]}"
+                        break
+            except Exception:
+                pass
+        os.environ["DISPLAY"] = found_disp if found_disp else ":0"
+
+    if not os.environ.get("XAUTHORITY"):
+        candidates = [
+            os.path.expanduser("~/.Xauthority"),
+            "/home/auo/.Xauthority",
+            "/root/.Xauthority",
+        ]
+        if os.path.isdir("/run/user"):
+            try:
+                for uid in sorted(os.listdir("/run/user")):
+                    candidates.append(f"/run/user/{uid}/.Xauthority")
+            except Exception:
+                pass
+        for cand in candidates:
+            try:
+                if os.path.isfile(cand) and os.access(cand, os.R_OK):
+                    os.environ["XAUTHORITY"] = cand
+                    break
+            except Exception:
+                pass
+
+
 def try_send(msg, host="127.0.0.1", port=DEFAULT_PORT):
     try:
         with socket.create_connection((host, port), timeout=0.5) as s:
@@ -1110,13 +1203,18 @@ if __name__ == "__main__":
     # 命令列參數說明見檔案開頭註解
     argv = sys.argv[1:]
     show_panel_flag = any(a in argv for a in ("--show-panel", "--show-bar", "--bar"))
+    hide_panel_flag = any(a in argv for a in ("--hide-panel", "--hide-bar"))
     hide_panel = not show_panel_flag  # bar 預設關閉
     auto_flag = any(a in argv for a in ("--auto", "--play"))
     no_auto_flag = "--no-auto" in argv
     auto_play = auto_flag and not no_auto_flag
     interval_sec = AUTO_PLAY_INTERVAL_SEC
     initial_level = 1
+    level_specified = None
+    up_flag = any(a in argv for a in ("--up", "-u"))
+    down_flag = any(a in argv for a in ("--down", "-d"))
     invert_brightness = any(a in argv for a in ("--invert", "--invert-brightness"))
+    hide_cursor = not any(a in argv for a in ("--show-cursor", "--cursor"))
     bmp_target = None
 
     rest = []
@@ -1130,9 +1228,10 @@ if __name__ == "__main__":
                 print(f"[FD_viewer] --interval 需為秒數，忽略：{argv[i + 1]}")
             i += 2
             continue
-        if a in ("--level", "-l", "--dbv") and i + 1 < len(argv):
+        if a in ("--level", "-l", "--dbv", "--set") and i + 1 < len(argv):
             try:
-                initial_level = int(argv[i + 1])
+                level_specified = int(argv[i + 1])
+                initial_level = level_specified
             except ValueError:
                 print(f"[FD_viewer] --level 需為 1~6，忽略：{argv[i + 1]}")
             i += 2
@@ -1142,7 +1241,9 @@ if __name__ == "__main__":
             i += 2
             continue
         if a in ("--hide-panel", "--show-panel", "--show-bar", "--hide-bar", "--bar",
-                 "--no-auto", "--auto", "--play", "--invert", "--invert-brightness"):
+                 "--no-auto", "--auto", "--play", "--invert", "--invert-brightness",
+                 "--show-cursor", "--hide-cursor", "--cursor", "--no-cursor",
+                 "--up", "-u", "--down", "-d"):
             i += 1
             continue
         rest.append(a)
@@ -1151,11 +1252,59 @@ if __name__ == "__main__":
     if bmp_target is None and rest and not rest[0].startswith("-"):
         bmp_target = rest[0]
 
-    # IPC 轉發：若已有執行中的 viewer.py，直接送出指令並離開
-    if bmp_target and try_send(f"BMP {bmp_target}"):
-        sys.exit(0)
+    # IPC 轉發：若已有執行中的 viewer.py (如 fd.service)，直接將指令轉發給該實例並離開
+    ipc_cmds = []
+    if level_specified is not None:
+        ipc_cmds.append(f"LEVEL {level_specified}")
+    if up_flag:
+        ipc_cmds.append("DBV_UP")
+    if down_flag:
+        ipc_cmds.append("DBV_DOWN")
+    if bmp_target:
+        ipc_cmds.append(f"BMP {bmp_target}")
+    if show_panel_flag:
+        ipc_cmds.append("PANEL_ON")
+    elif hide_panel_flag:
+        ipc_cmds.append("PANEL_OFF")
+    if auto_flag:
+        ipc_cmds.append("START")
+    elif no_auto_flag:
+        ipc_cmds.append("STOP")
 
-    root = tk.Tk()
+    if ipc_cmds:
+        all_ok = True
+        for cmd in ipc_cmds:
+            if not try_send(cmd):
+                all_ok = False
+                break
+        if all_ok:
+            print(f"[FD_viewer] 指令已成功轉發至運行中的 viewer (Port {DEFAULT_PORT}): {' | '.join(ipc_cmds)}")
+            sys.exit(0)
+
+    # 若未運行 GUI，但使用者僅要求調整亮度 (--level 或 --set 且無指定圖檔)
+    if level_specified is not None and bmp_target is None and not show_panel_flag:
+        print(f"[FD_viewer] 偵測到無運行中的 GUI，直接透過 DBVController 套用第 {level_specified} 檔亮度...")
+        dbv_ctrl = DBVController()
+        if dbv_ctrl.apply_level(level_specified):
+            print(f"[FD_viewer] 亮度第 {level_specified} 檔已直接套用成功。")
+            sys.exit(0)
+        else:
+            print(f"[FD_viewer 錯誤] 亮度第 {level_specified} 檔直接套用失敗！", file=sys.stderr)
+            sys.exit(1)
+
+    ensure_display_env()
+    try:
+        root = tk.Tk()
+    except tk.TclError as e:
+        print(f"[FD_viewer 錯誤] 無法初始化圖形視窗 (X11 Display 失敗): {e}", file=sys.stderr)
+        print("可能原因與解決方式：", file=sys.stderr)
+        print("  1. 透過 SSH 連線：", file=sys.stderr)
+        print("     - 若欲顯示於 Ubuntu 本機實體螢幕：請在終端執行 export DISPLAY=:0", file=sys.stderr)
+        print("       (若有權限問題，請加上 export XAUTHORITY=/home/auo/.Xauthority)", file=sys.stderr)
+        print("     - 若欲顯示於遠端電腦：請使用 ssh -X auo@<ip> 啟用 X11 轉發", file=sys.stderr)
+        print("  2. 以 systemd 服務執行：請確認 service 檔案有設定 Environment=\"DISPLAY=:0\"", file=sys.stderr)
+        sys.exit(1)
+
     app = FDFullscreenApp(
         root,
         initial_target=bmp_target,
@@ -1164,6 +1313,7 @@ if __name__ == "__main__":
         interval_sec=interval_sec,
         initial_level=initial_level,
         invert_brightness=invert_brightness,
+        hide_cursor=hide_cursor,
     )
     app.start_ipc_server()
     root.mainloop()

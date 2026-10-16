@@ -13,6 +13,8 @@ Wants=auto_pipeline.service
 Type=simple
 User=root
 WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI/fd
+Environment="DISPLAY=:1"
+Environment="LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI"
 ExecStart=/usr/bin/python3 /home/auo/Desktop/CDMC/one_SPI/fd/viewer.py
 
 Restart=on-failure
