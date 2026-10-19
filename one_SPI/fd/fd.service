@@ -7,7 +7,7 @@
 [Unit]
 Description=FD Check
 After=auto_pipeline.service
-Wants=auto_pipeline.service
+Wants=auto_pipeline.service fd-gpio.service
 
 [Service]
 Type=simple

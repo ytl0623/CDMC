@@ -10,11 +10,11 @@
 #   python viewer.py --show-panel     啟動時顯示控制面板 (亦支援 --show-bar)
 #
 #   鍵盤快捷鍵：
-#     ← / →          : 切換上一張 / 下一張圖片 (PageUp / PageDown / [ / ])
-#                      (每張 Pattern 自動套用固定亮度檔位)
+#     ← / →          : 切換上一張 / 下一張圖片
 #     空白鍵 (Space) : 播放 / 暫停自動輪播
 #     Ctrl / Tab / b : 顯示 / 隱藏控制 bar (預設關閉)
 #     c              : 切換顯示 / 隱藏鼠標 (預設隱藏)
+#     F5             : 換片重啟
 #     F11            : 切換全螢幕
 #     Esc / q        : 離開
 #
@@ -552,6 +552,10 @@ class FDFullscreenApp:
         self.root.title("FD 圖片全畫面檢視器")
         self.root.attributes("-fullscreen", True)
         self.root.configure(bg="#000000")
+        self.root.lift()
+        self.root.focus_force()
+        for delay in (50, 200, 500, 1000, 2000):
+            self.root.after(delay, self._ensure_focus)
 
         self.fd_dir = get_fd_dir()
         self.pattern_dir = os.path.join(self.fd_dir, PATTERN_SUBDIR)
@@ -585,6 +589,9 @@ class FDFullscreenApp:
         self.root.bind("<Q>", lambda e: self.on_close())
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<F11>", self.toggle_fullscreen)
+        self.root.bind("<F5>", lambda e: self.trigger_reload_pipeline())
+        self.root.bind("<r>", lambda e: self.trigger_reload_pipeline())
+        self.root.bind("<R>", lambda e: self.trigger_reload_pipeline())
 
         # 控制列 (bar / 面板) 顯示與隱藏
         self.root.bind("<Control_L>", self.toggle_panel)
@@ -597,13 +604,9 @@ class FDFullscreenApp:
         self.root.bind("<c>", self.toggle_cursor)
         self.root.bind("<C>", self.toggle_cursor)
 
-        # 鍵盤左右切換圖片 (單純用左右方向鍵切換 Pattern)
+        # 鍵盤左右切換圖片 (僅保留左右方向鍵 ← / → 切換 Pattern)
         self.root.bind("<Left>", lambda e: self.step_pattern(-1))
         self.root.bind("<Right>", lambda e: self.step_pattern(1))
-        self.root.bind("<Prior>", lambda e: self.step_pattern(-1))
-        self.root.bind("<Next>", lambda e: self.step_pattern(1))
-        self.root.bind("<bracketleft>", lambda e: self.step_pattern(-1))
-        self.root.bind("<bracketright>", lambda e: self.step_pattern(1))
 
         # 上下方向鍵不切換亮度，予以屏蔽 (避免焦點切換)
         self.root.bind("<Up>", lambda e: "break")
@@ -792,7 +795,7 @@ class FDFullscreenApp:
                              activeforeground=WHITE, relief=tk.FLAT, bd=0, takefocus=0,
                              cursor="hand2", font=("TkDefaultFont", 8, "bold"), padx=8, pady=2)
         btn_prev.pack(side=tk.LEFT, padx=(0, 3))
-        Tooltip(btn_prev, "上一張 (← / PageUp / [)")
+        Tooltip(btn_prev, "上一張 (←)")
 
         self.btn_play = tk.Button(nav_frame, text="", command=self.toggle_auto_play,
                                   bg="#2b313c", fg=TEXT, activebackground="#424a57",
@@ -807,7 +810,7 @@ class FDFullscreenApp:
                              activeforeground=WHITE, relief=tk.FLAT, bd=0, takefocus=0,
                              cursor="hand2", font=("TkDefaultFont", 8, "bold"), padx=8, pady=2)
         btn_next.pack(side=tk.LEFT)
-        Tooltip(btn_next, "下一張 (→ / PageDown / ])")
+        Tooltip(btn_next, "下一張 (→)")
 
         self._update_play_ui()
 
@@ -827,6 +830,46 @@ class FDFullscreenApp:
     def _hide_osd(self):
         self._osd_job = None
         self.osd_label.place_forget()
+
+    def _ensure_focus(self):
+        """確保 X11 視窗擁有鍵盤焦點"""
+        if self._running:
+            try:
+                self.root.lift()
+                self.root.focus_force()
+            except Exception:
+                pass
+
+    def trigger_reload_pipeline(self):
+        """觸發換片重啟流程：依序重新執行 init.service -> auto_pipeline.service -> fd.service"""
+        self.show_osd("🔄 換片重啟中 (init ➔ auto_pipeline ➔ fd)...", duration_ms=6000, fg="#4d9cff")
+        self.root.update_idletasks()
+
+        reload_cmd = (
+            "systemctl restart init.service && "
+            "systemctl restart auto_pipeline.service && "
+            "systemctl restart fd.service"
+        )
+
+        def worker():
+            print("[Viewer] 換片重啟流程觸發...", flush=True)
+            is_root = getattr(os, "geteuid", lambda: 1)() == 0
+            run_cmd = ["systemd-run", "--collect", "/bin/bash", "-c", reload_cmd]
+            if not is_root:
+                run_cmd.insert(0, "sudo")
+
+            try:
+                res = subprocess.run(run_cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    print(f"[Viewer] systemd-run 回傳非 0 ({res.stderr.strip()})，嘗試直接以 bash 執行...", flush=True)
+                    direct_cmd = ["/bin/bash", "-c", reload_cmd]
+                    if not is_root:
+                        direct_cmd.insert(0, "sudo")
+                    subprocess.run(direct_cmd)
+            except Exception as e:
+                print(f"[Viewer] 換片重啟例外: {e}", flush=True)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ---------- 亮度檔位控制 (每張 Pattern 固定檔位) ----------
     def _dbv_worker(self):
@@ -1010,6 +1053,7 @@ class FDFullscreenApp:
             self.set_cursor_visible(False)
 
     def on_bg_click(self, event=None):
+        self._ensure_focus()
         if not self.is_panel_visible:
             self.show_panel()
             return "break"
@@ -1160,6 +1204,8 @@ class FDFullscreenApp:
                         self.root.after(0, self.show_external, data.split(maxsplit=1)[1].strip())
                     elif cmd in ("NEXT", "PREV"):
                         self.root.after(0, self.step_pattern, 1 if cmd == "NEXT" else -1)
+                    elif cmd in ("RELOAD", "RELOAD_PIPELINE", "RESTART_ALL"):
+                        self.root.after(0, self.trigger_reload_pipeline)
                     elif cmd in ("PLAY", "AUTO_ON", "START"):
                         self.root.after(0, self.set_auto_play, True)
                     elif cmd in ("PAUSE", "STOP", "AUTO_OFF"):
