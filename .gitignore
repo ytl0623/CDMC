@@ -34,6 +34,7 @@ TestResults.xml
 !one_SPI/fd/S06_1036x660/*.bmp
 !one_SPI/test/*.bmp
 *.bin
-!test.bin
+!test*
 *.pyc
 DMC_Example_7_level/
+!DG*
