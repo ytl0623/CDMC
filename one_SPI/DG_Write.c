@@ -16,7 +16,8 @@
  *   sudo ./DG_Write --file0 a.bin --file1 b.bin
  *
  * 選項：
- *   --no-verify       略過讀回驗證 (預設會以 Single SPI 讀回並比對 Checksum)
+ *   --no-verify       略過讀回驗證 (預設會以 QSPI 讀回並比對 Checksum)
+ *   --single-verify   使用 Single SPI 讀回驗證 (預設為 QSPI 快速驗證)
  *
  * 離開碼：bitmask。bit0=第0片失敗, bit1=第1片失敗 ... 0 表示全部成功。
  */
@@ -105,6 +106,7 @@ static const PanelMap g_panelMap[] = {
 #define CMD_PAGE_PROG      0x02
 #define CMD_CHIP_ERASE     0xC7  // [60] 或 [C7]
 #define CMD_READ_DATA      0x03
+#define CMD_QUAD_READ_6B   0x6B  // QSPI 1-1-4 快速讀取指令
 
 #define PAGE_SIZE          256
 #define FLASH_TOTAL_BYTES  (8 * 1024 * 1024)  // Flash 容量 (8MB)
@@ -464,7 +466,7 @@ static bool wait_flash_ready(FT_HANDLE ftHandle, int timeout_ms)
    單片 DG.bin 燒錄與驗證流程
    回傳 0 = 成功, 1 = 失敗
 ====================================================================== */
-static int ProcessWriteDGPanel(int panelIdx, const char *binFilename, bool doVerify)
+static int ProcessWriteDGPanel(int panelIdx, const char *binFilename, bool doVerify, bool useQspiVerify)
 {
     struct timespec tPanelStart = TimeNow();
     const PanelMap *m = &g_panelMap[panelIdx];
@@ -577,10 +579,11 @@ static int ProcessWriteDGPanel(int panelIdx, const char *binFilename, bool doVer
     }
     LogMsg(m->name, "Flash JEDEC ID: %02X %02X %02X\n", id_buf[0], id_buf[1], id_buf[2]);
 
-    /* Write Status Register 2 (0x31 0x02) */
+    /* Write Status Register 2 (0x31 0x02 - Quad Enable) */
     FT4222_SPIMaster_SingleWrite(ftHandle, &wren, 1, &sz, TRUE);
     uint8_t cmd_wrsr2[2] = {0x31, (uint8_t)(0x02)};
     FT4222_SPIMaster_SingleWrite(ftHandle, cmd_wrsr2, 2, &sz, TRUE);
+    wait_flash_ready(ftHandle, 1000);
 
     /*
     // --- 4. 全晶片擦除 ---
@@ -676,7 +679,7 @@ static int ProcessWriteDGPanel(int panelIdx, const char *binFilename, bool doVer
     LogMsg(m->name, "燒錄完成, 耗時: %.2f 秒 (平均 %.2f KB/s)\n",
            write_time, (total_bytes / 1024.0) / (write_time > 0 ? write_time : 1));
 
-    /* STEP 3: 讀取並驗證 */
+    /* STEP 3: 讀取並驗證 (支援 QSPI 快速讀取與 Single SPI 回讀) */
     int total_match = 1;
     uint32_t first_mismatch = 0xFFFFFFFF;
     uint32_t tail_checksum_RD = 0;
@@ -684,8 +687,107 @@ static int ProcessWriteDGPanel(int panelIdx, const char *binFilename, bool doVer
 
     if (write_ok && doVerify)
     {
+        if (useQspiVerify)
+        {
+            LogMsg(m->name, "正在以 QSPI (1-1-4 CMD 0x6B) 快速讀取並驗證 DG 資料 (%u 頁)...\n", total_pages);
+            struct timespec tVerifyStart = TimeNow();
+
+            /* 切換至 QSPI 模式 (CLK_DIV_8) */
+            ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_QUAD, CLK_DIV_8,
+                                                 CLK_IDLE_LOW, CLK_LEADING, 0x01);
+            if (ft4222Status != FT4222_OK)
+            {
+                LogMsg(m->name, "[警告] QSPI 初始化失敗 (code=%d), 降級為 Single SPI 驗證\n", ft4222Status);
+                goto fallback_single_verify;
+            }
+            FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_LOW);
+
+            uint8_t *rx_chunk = (uint8_t *)malloc(total_bytes);
+            if (!rx_chunk)
+            {
+                LogMsg(m->name, "[錯誤] QSPI 驗證緩衝區配置失敗, 降級為 Single SPI 驗證\n");
+                goto fallback_single_verify;
+            }
+
+            uint32_t flash_base_addr = DG_START_PAGE * PAGE_SIZE;
+            uint8_t write_buf[5];
+            write_buf[0] = CMD_QUAD_READ_6B;
+            write_buf[1] = (uint8_t)((flash_base_addr >> 16) & 0xFF);
+            write_buf[2] = (uint8_t)((flash_base_addr >> 8) & 0xFF);
+            write_buf[3] = (uint8_t)(flash_base_addr & 0xFF);
+            write_buf[4] = 0x00; // Dummy Byte
+
+            uint32_t transferred = 0;
+            ft4222Status = FT4222_SPIMaster_MultiReadWrite(
+                ftHandle, rx_chunk, write_buf,
+                5, 0, (uint16)total_bytes, &transferred
+            );
+
+            if (ft4222Status != FT4222_OK || transferred != total_bytes)
+            {
+                LogMsg(m->name, "[錯誤] QSPI 讀取失敗，位址 0x%06X (code=%d, transferred=%u)\n",
+                       flash_base_addr, ft4222Status, transferred);
+                total_match = 0;
+            }
+            else
+            {
+                for (uint32_t i = 0; i < total_bytes; i++)
+                {
+                    read_checksum += rx_chunk[i];
+                    uint8_t expected = file_data[i];
+                    if (rx_chunk[i] != expected)
+                    {
+                        total_match = 0;
+                        if (first_mismatch == 0xFFFFFFFF)
+                            first_mismatch = flash_base_addr + i;
+                    }
+                }
+            }
+            free(rx_chunk);
+
+            /* 讀取 Checksum 頁面：以 QSPI 讀回尾端 Checksum 頁 */
+            uint32_t chk_addr = (total_pages + DG_START_PAGE) * PAGE_SIZE;
+            uint8_t chk_write_buf[5];
+            chk_write_buf[0] = CMD_QUAD_READ_6B;
+            chk_write_buf[1] = (uint8_t)((chk_addr >> 16) & 0xFF);
+            chk_write_buf[2] = (uint8_t)((chk_addr >> 8) & 0xFF);
+            chk_write_buf[3] = (uint8_t)(chk_addr & 0xFF);
+            chk_write_buf[4] = 0x00; // Dummy Byte
+
+            uint8_t chk_rx[4] = {0};
+            uint32_t chk_transferred = 0;
+            ft4222Status = FT4222_SPIMaster_MultiReadWrite(
+                ftHandle, chk_rx, chk_write_buf,
+                5, 0, 4, &chk_transferred
+            );
+            if (ft4222Status == FT4222_OK && chk_transferred >= 4)
+            {
+                tail_checksum_RD = ((uint32_t)chk_rx[0] << 24) |
+                                   ((uint32_t)chk_rx[1] << 16) |
+                                   ((uint32_t)chk_rx[2] << 8)  |
+                                   ((uint32_t)chk_rx[3]);
+            }
+            else
+            {
+                LogMsg(m->name, "[警告] QSPI 讀取 Checksum 頁面失敗 (code=%d)\n", ft4222Status);
+            }
+
+            FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
+
+            struct timespec tVerifyEnd = TimeNow();
+            read_time = TimeDiffSec(tVerifyStart, tVerifyEnd);
+            LogMsg(m->name, "QSPI 驗證讀取完成, 耗時: %.2f 秒\n", read_time);
+            goto verify_done;
+        }
+
+fallback_single_verify:
         LogMsg(m->name, "正在以 Single SPI 讀取並驗證 DG 資料 (%u 頁)...\n", total_pages);
+        read_checksum = 0;
         struct timespec tVerifyStart = TimeNow();
+
+        FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
+                              CLK_IDLE_LOW, CLK_LEADING, 0x01);
+        FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_LOW);
 
         for (uint32_t p = DG_START_PAGE; p < (total_pages + DG_START_PAGE); p++)
         {
@@ -730,9 +832,14 @@ static int ProcessWriteDGPanel(int panelIdx, const char *binFilename, bool doVer
                            ((uint32_t)chk_rx[2] << 8)  |
                            ((uint32_t)chk_rx[3]);
 
+        FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
+
         struct timespec tVerifyEnd = TimeNow();
         read_time = TimeDiffSec(tVerifyStart, tVerifyEnd);
         LogMsg(m->name, "Single SPI 驗證讀取完成, 耗時: %.2f 秒\n", read_time);
+
+verify_done:
+        ;
     }
 
     /* 釋放資源 */
@@ -783,13 +890,14 @@ typedef struct {
     int         panelIdx;
     char        binFilename[512];
     bool        doVerify;
+    bool        useQspiVerify;
     int         result;
 } WriteDGThreadArg;
 
 static void *DGWritePanelThread(void *arg)
 {
     WriteDGThreadArg *p = (WriteDGThreadArg *)arg;
-    p->result = ProcessWriteDGPanel(p->panelIdx, p->binFilename, p->doVerify);
+    p->result = ProcessWriteDGPanel(p->panelIdx, p->binFilename, p->doVerify, p->useQspiVerify);
     return NULL;
 }
 
@@ -826,6 +934,7 @@ int main(int argc, char *argv[])
     bool        doList        = false;
     bool        selectAll     = true;
     bool        doVerify      = true;
+    bool        useQspiVerify = true;
     bool        selected[PANEL_COUNT];
     const char *wantUsb[PANEL_COUNT];
     int         wantUsbCount = 0;
@@ -851,6 +960,7 @@ int main(int argc, char *argv[])
         else if (strcmp(a, "--list") == 0)      doList = true;
         else if (strcmp(a, "--all") == 0)       selectAll = true;
         else if (strcmp(a, "--no-verify") == 0) doVerify = false;
+        else if (strcmp(a, "--single-verify") == 0) useQspiVerify = false;
         else if (strcmp(a, "--panel") == 0 && i + 1 < argc)
         {
             int idx = atoi(argv[++i]);
@@ -956,13 +1066,14 @@ int main(int argc, char *argv[])
             threadArgs[i].panelIdx = i;
             snprintf(threadArgs[i].binFilename, sizeof(threadArgs[i].binFilename),
                      "%s", panelFile[i]);
-            threadArgs[i].doVerify = doVerify;
-            threadArgs[i].result   = 0;
+            threadArgs[i].doVerify      = doVerify;
+            threadArgs[i].useQspiVerify = useQspiVerify;
+            threadArgs[i].result        = 0;
 
             if (pthread_create(&threads[i], NULL, DGWritePanelThread, &threadArgs[i]) != 0)
             {
                 LogMsg(g_panelMap[i].name, "[警告] 無法建立 pthread 執行緒, 改為直接執行\n");
-                threadArgs[i].result = ProcessWriteDGPanel(i, threadArgs[i].binFilename, doVerify);
+                threadArgs[i].result = ProcessWriteDGPanel(i, threadArgs[i].binFilename, doVerify, useQspiVerify);
             }
             else
             {

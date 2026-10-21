@@ -99,8 +99,7 @@ static const PanelMap g_panelMap[] = {
 #define PANEL_COUNT ((int)(sizeof(g_panelMap) / sizeof(g_panelMap[0])))
 
 /* ---------------- Flash 與 SPI 參數 ---------------- */
-#define CMD_READ_DATA       0x03    // Single SPI 讀取指令 (用於 Checksum 精確回讀)
-#define CMD_QUAD_READ_6B    0x6B    // QSPI 1-1-4 快速讀取指令 (用於大量資料快速讀取)
+#define CMD_READ_DATA       0x03    // Single SPI 讀取指令 (3-byte Address: 指令(1)+位址(3))
 // 預設讀取大小 1036x660: 4621932 + 4(checkSUM) = 4621936
 #define DEFAULT_FLASH_SIZE  4621936
 #define CHUNK_SIZE          32768   // 每次讀取 32KB
@@ -523,12 +522,12 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
     FT_SetLatencyTimer(ftHandle, 2);
     FT_SetUSBParameters(ftHandle, 65536, 65536);
 
-    /* 1. 初始化 QSPI (Quad SPI, CLK_DIV_8) 快速讀取資料本體 */
-    ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_QUAD, CLK_DIV_8,
+    /* 1. 初始化 Single SPI (SPI_IO_SINGLE, CLK_DIV_8) 讀取資料本體 */
+    ft4222Status = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
                                          CLK_IDLE_LOW, CLK_LEADING, 0x01);
     if (ft4222Status != FT4222_OK)
     {
-        LogMsg(m->name, "[錯誤] QSPI Master 初始化失敗 (code=%d)\n", ft4222Status);
+        LogMsg(m->name, "[錯誤] SPI Master 初始化失敗 (code=%d)\n", ft4222Status);
         free(read_buf);
         fclose(fp);
         FT_Close(ftHandle);
@@ -537,9 +536,9 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
 
     FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_LOW);
 
-    /* 2. 核心讀取迴圈 (QSPI 快速讀取純資料區段) */
+    /* 2. 核心讀取迴圈 (Single SPI CMD 0x03 讀取純資料區段) */
     int read_ok = 1;
-    uint8_t write_buf[5];
+    uint8_t read_cmd[4];
     uint32_t dataSize = (doChecksum && flashSize >= 4) ? (flashSize - 4) : flashSize;
 
     for (uint32_t addr = 0; addr < dataSize; addr += CHUNK_SIZE)
@@ -550,28 +549,30 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
             readLen = (uint16)(dataSize - addr);
         }
 
-        write_buf[0] = CMD_QUAD_READ_6B;
-        write_buf[1] = (uint8_t)((addr >> 16) & 0xFF);
-        write_buf[2] = (uint8_t)((addr >> 8) & 0xFF);
-        write_buf[3] = (uint8_t)(addr & 0xFF);
-        write_buf[4] = 0x00; // Dummy Byte
+        read_cmd[0] = CMD_READ_DATA;
+        read_cmd[1] = (uint8_t)((addr >> 16) & 0xFF);
+        read_cmd[2] = (uint8_t)((addr >> 8) & 0xFF);
+        read_cmd[3] = (uint8_t)(addr & 0xFF);
 
-        ft4222Status = FT4222_SPIMaster_MultiReadWrite(
-            ftHandle,
-            read_buf,
-            write_buf,
-            5,               // singleWriteLen
-            0,               // multiWriteLen
-            readLen,         // multiReadLen
-            &szTransferred
-        );
+        uint16 szCmd = 0;
+        uint16 szRead = 0;
 
-        if (ft4222Status != FT4222_OK)
+        ft4222Status = FT4222_SPIMaster_SingleWrite(ftHandle, read_cmd, 4, &szCmd, FALSE);
+        if (ft4222Status != FT4222_OK || szCmd != 4)
+        {
+            LogMsg(m->name, "[錯誤] 位址 0x%06X 寫入讀取指令失敗，Code: %d\n", addr, ft4222Status);
+            read_ok = 0;
+            break;
+        }
+
+        ft4222Status = FT4222_SPIMaster_SingleRead(ftHandle, read_buf, readLen, &szRead, TRUE);
+        if (ft4222Status != FT4222_OK || szRead != readLen)
         {
             LogMsg(m->name, "[錯誤] 位址 0x%06X 讀取失敗，Code: %d\n", addr, ft4222Status);
             read_ok = 0;
             break;
         }
+        szTransferred = szRead;
 
         /* 累加資料區 Checksum 並寫入輸出檔案 */
         for (uint32_t i = 0; i < szTransferred; i++)
@@ -582,45 +583,37 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
         {
             float progress = (float)(addr + szTransferred) / dataSize * 100.0f;
             if (progress > 100.0f) progress = 100.0f;
-            LogMsg(m->name, "QSPI 讀取進度: %5.1f%% [Addr: 0x%06X]\n", progress, addr);
+            LogMsg(m->name, "SPI 讀取進度: %5.1f%% [Addr: 0x%06X]\n", progress, addr);
         }
     }
 
-    /* 釋放 QSPI 模式 */
-    FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
-
-    /* 3. 讀取 Checksum：僅保留 Single SPI (CMD 0x03, 時脈 CLK_DIV_8) 回讀尾端 4 bytes */
+    /* 3. 讀取 Checksum：Single SPI (CMD 0x03, 時脈 CLK_DIV_8) 回讀尾端 4 bytes */
     if (read_ok && doChecksum && flashSize >= 4)
     {
-        FT4222_STATUS st2 = FT4222_SPIMaster_Init(ftHandle, SPI_IO_SINGLE, CLK_DIV_8,
-                                                  CLK_IDLE_LOW, CLK_LEADING, 0x01);
-        if (st2 == FT4222_OK)
+        uint32_t tail_addr = flashSize - 4;
+        uint8_t tail_cmd[4] = {
+            CMD_READ_DATA, // 0x03
+            (uint8_t)((tail_addr >> 16) & 0xFF),
+            (uint8_t)((tail_addr >> 8) & 0xFF),
+            (uint8_t)(tail_addr & 0xFF)
+        };
+        uint8_t tail_buf[4] = {0};
+        uint16 sz16 = 0;
+        FT4222_SPIMaster_SingleWrite(ftHandle, tail_cmd, 4, &sz16, FALSE);
+        FT4222_SPIMaster_SingleRead(ftHandle, tail_buf, 4, &sz16, TRUE);
+        if (sz16 == 4)
         {
-            uint32_t tail_addr = flashSize - 4;
-            uint8_t read_cmd[4] = {
-                CMD_READ_DATA, // 0x03
-                (uint8_t)((tail_addr >> 16) & 0xFF),
-                (uint8_t)((tail_addr >> 8) & 0xFF),
-                (uint8_t)(tail_addr & 0xFF)
-            };
-            uint8_t tail_buf[4] = {0};
-            uint16 sz16 = 0;
-            FT4222_SPIMaster_SingleWrite(ftHandle, read_cmd, 4, &sz16, FALSE);
-            FT4222_SPIMaster_SingleRead(ftHandle, tail_buf, 4, &sz16, TRUE);
-            if (sz16 == 4)
-            {
-                checksum32_RD = ((uint32_t)tail_buf[0] << 24) |
-                                ((uint32_t)tail_buf[1] << 16) |
-                                ((uint32_t)tail_buf[2] << 8)  |
-                                ((uint32_t)tail_buf[3]);
-            }
+            checksum32_RD = ((uint32_t)tail_buf[0] << 24) |
+                            ((uint32_t)tail_buf[1] << 16) |
+                            ((uint32_t)tail_buf[2] << 8)  |
+                            ((uint32_t)tail_buf[3]);
         }
         else
         {
-            LogMsg(m->name, "[警告] Single SPI 初始化失敗 (code=%d), 無法讀取尾端 Checksum\n", st2);
+            LogMsg(m->name, "[警告] 讀取尾端 Checksum 失敗 (sz=%u)\n", (unsigned)sz16);
         }
-        FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
     }
+    FT4222_SPIMaster_SetCS(ftHandle, CS_ACTIVE_HIGH);
 
     free(read_buf);
     fclose(fp);
@@ -652,7 +645,7 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
     LogMsg(m->name, "寫入檔案大小 : %u Bytes\n", dataSize);
     LogMsg(m->name, "讀取耗時     : %.3f 秒\n", totalSec);
     LogMsg(m->name, "平均速度     : %.2f KB/s\n", (flashSize / 1024.0) / (totalSec > 0 ? totalSec : 1));
-    LogMsg(m->name, "計算 Checksum: 0x%08X (QSPI 資料累加)\n", checksum32);
+    LogMsg(m->name, "計算 Checksum: 0x%08X (SPI 資料累加)\n", checksum32);
     if (doChecksum && flashSize >= 4)
     {
         LogMsg(m->name, "回讀 Checksum: 0x%08X (Single SPI 0x03 驗證: %s)\n",
