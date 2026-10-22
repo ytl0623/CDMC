@@ -29,7 +29,7 @@ static const char*   MAIN_PY_PATH   = "/home/auo/Desktop/CDMC/one_SPI/main.py";
 static const char*   BMP_DIR        = "/home/auo/Desktop/CDMC/one_SPI/test";
 static const char*   CDMC_FIFO_PATH = "/tmp/cdmc_cmd";
 static const int     BMP_MIN        = 1;
-static const int     BMP_MAX        = 255; // 不再限制 1~4，支援所有有效測試圖片編號 (1~255)
+static const int     BMP_MAX        = 255;
 
 static const int     I2C_WRITE_TIMEOUT_SEC = 30;
 static const int     POLL_TIMEOUT_MS       = 1000;
@@ -42,13 +42,17 @@ static const int     UART_REOPEN_WAIT_MS = 15000;
 static const uint8_t CMD_RESET          = 0x00;
 static const uint8_t CMD_UART_RECV      = 0x01;
 static const uint8_t CMD_SPI_WRITE      = 0x02;
+static const uint8_t CMD_SET_BRIGHTNESS = 0x03;
 static const uint8_t CMD_DEMURA         = 0x04; // 01:on / 00:off
 static const uint8_t CMD_DG             = 0x05;
-static const uint8_t CMD_OTP_CHECK      = 0x06; // 執行 auto_pipeline.sh all
-static const uint8_t CMD_SHOW_COLOR_RGB = 0x46; // 接收 0x46 R_val, G_val, B_val (ACK 0x01 / FAIL 0xFF)
+static const uint8_t CMD_OTP_CHECK      = 0x06; // auto_pipeline.sh all
+static const uint8_t CMD_SHOW_COLOR_RGB = 0x46;
 
 static const uint8_t CMD_SHOW_BMP       = 0x0A;
 static const uint8_t CMD_ENTER_UPDATE   = 0x0B;
+
+static const int     BRIGHTNESS_MIN     = 1;
+static const int     BRIGHTNESS_MAX     = 5;
 
 static bool g_demura_enabled = false;
 
@@ -664,6 +668,82 @@ static int run_show_bmp(uint8_t idx) {
     return ok ? 0 : -1;
 }
 
+// ─── 亮度切換流程 (CMD 0x03) ───────────────────────────
+static bool send_brightness_socket(uint8_t level) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return false;
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 300000; // 300ms
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+
+    struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons(18888);
+    if (inet_pton(AF_INET, "127.0.0.1", &serv_addr.sin_addr) <= 0) {
+        close(sock);
+        return false;
+    }
+
+    if (connect(sock, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+        close(sock);
+        return false;
+    }
+
+    char buf[64];
+    int len = std::snprintf(buf, sizeof(buf), "LEVEL %d\n", (int)level);
+    if (send(sock, buf, len, 0) < 0) {
+        close(sock);
+        return false;
+    }
+
+    char reply[64] = {0};
+    int rlen = recv(sock, reply, sizeof(reply) - 1, 0);
+    close(sock);
+
+    return (rlen > 0 && strstr(reply, "OK"));
+}
+
+static int run_set_brightness(uint8_t level) {
+    fprintf(stderr, "[BRIGHT] Request set brightness level=%d\n", (int)level);
+
+    if (level < BRIGHTNESS_MIN || level > BRIGHTNESS_MAX) {
+        fprintf(stderr, "[ERR ] 亮度 level 無效: %d (有效範圍: %d ~ %d)\n",
+                (int)level, BRIGHTNESS_MIN, BRIGHTNESS_MAX);
+        return -1;
+    }
+
+    // 1. 若 GUI (main.py) 正在運行中，透過 Socket IPC 即時更新亮度
+    if (send_brightness_socket(level)) {
+        fprintf(stderr, "[BRIGHT] Updated brightness via socket IPC successfully (level: %d).\n", (int)level);
+        return 0;
+    }
+
+    // 2. 若 GUI 未運行，直接透過 main.py --level 套用硬體亮度
+    const char* py_path = find_rgb_tool_path();
+    if (!py_path) {
+        fprintf(stderr, "[ERR ] Cannot find main.py for brightness control!\n");
+        return -1;
+    }
+
+    char cmd[512];
+    std::snprintf(cmd, sizeof(cmd),
+                  "env LD_LIBRARY_PATH=\"%s:$LD_LIBRARY_PATH\" python3 \"%s\" --level %d",
+                  WORK_DIR, py_path, (int)level);
+    fprintf(stderr, "[BRIGHT] GUI not running, applying brightness directly via main.py: %s\n", cmd);
+    int rc = run_cmd("SET_BRIGHTNESS", cmd, 10);
+    if (rc == 0) {
+        fprintf(stderr, "[BRIGHT] Brightness level %d applied successfully via main.py.\n", (int)level);
+        return 0;
+    } else {
+        fprintf(stderr, "[ERR ] Failed to apply brightness level %d via main.py (code=%d)!\n", (int)level, rc);
+        return -1;
+    }
+}
+
 // ─── 高速接收 BIN 資料 (3,000,000 bps) ─────────────
 static bool receive_bin_data(int fd, const char* out_path = "test.bin", long file_bytes = 4621932L) {
     const long TOTAL_BYTES = file_bytes + 4; // 含 4-byte CheckSum
@@ -1011,6 +1091,15 @@ int main() {
             // 3. 一切完全就緒後，才回送 ACK 給上位機
             delay_before_ack();
             send_result(g_fd, frame, ok);
+            break;
+        }
+
+        case CMD_SET_BRIGHTNESS: // 0x03 切換亮度 (1~5 檔)
+        {
+            fprintf(stderr, "[ACT ] Set Brightness level=%d\n", (int)val);
+            int rc = run_set_brightness(val);
+            delay_before_ack();
+            send_result(g_fd, frame, rc == 0);
             break;
         }
 

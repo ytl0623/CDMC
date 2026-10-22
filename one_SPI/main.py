@@ -5,10 +5,45 @@ import struct
 import socket
 import threading
 import re
+import time
+import subprocess
+import ctypes
+
+# 確保動態函式庫路徑 (libft4222.so, libftd2xx.so)
+_one_spi_dir = os.path.dirname(os.path.abspath(__file__))
+if _one_spi_dir not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = f"{_one_spi_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}".rstrip(":")
 
 DEFAULT_PORT = 18888
 SPECIAL_GRAYS = [24, 32, 64, 96, 128, 192, 224]
 PRESET_GRAYS = [0, 24, 32, 64, 96, 128, 192, 224, 255]
+
+# ==============================================================================
+# DBV 亮度控制 (1~5 檔，參考 branch fd viewer.py)
+#
+# 檔位 1~5 設定表：
+#   第 1 檔: 0xD6, 0x85 -> 2000 nits
+#   第 2 檔: 0xD6, 0x3E -> 800 nits
+#   第 3 檔: 0xD6, 0x15 -> 500 nits
+#   第 4 檔: 0xD6, 0x09 -> 200 nits
+#   第 5 檔: 0xD6, 0x02 -> 100 nits
+#
+# 寫入方式：
+#   write(0xFE, 0x62)
+#   write(0x4E, data0)
+#   write(0x4F, data1)
+#   write(0x28, data0)
+#   write(0x29, data1)
+# ==============================================================================
+
+DBV_LEVELS = [
+    {"level": 1, "data0": 0xD6, "data1": 0x85, "nits": "2000 nits"},
+    {"level": 2, "data0": 0xD6, "data1": 0x3E, "nits": "800 nits"},
+    {"level": 3, "data0": 0xD6, "data1": 0x15, "nits": "500 nits"},
+    {"level": 4, "data0": 0xD6, "data1": 0x09, "nits": "200 nits"},
+    {"level": 5, "data0": 0xD6, "data1": 0x02, "nits": "100 nits"},
+]
+LEVEL_COUNT = len(DBV_LEVELS)
 
 # ==============================================================================
 # 規格常數與路徑設定
@@ -259,6 +294,300 @@ def resolve_bmp_path(target):
 
 
 
+class Tooltip:
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.tip = None
+        self.widget.bind("<Enter>", self.enter, add="+")
+        self.widget.bind("<Leave>", self.leave, add="+")
+        self.widget.bind("<ButtonPress>", self.leave, add="+")
+
+    def enter(self, event=None):
+        if self.tip or not self.text:
+            return
+        x = max(10, self.widget.winfo_rootx() + (self.widget.winfo_width() // 2) - 30)
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        if y + 30 > self.widget.winfo_screenheight():
+            y = self.widget.winfo_rooty() - 30
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tw.attributes("-topmost", True)
+        lbl = tk.Label(tw, text=self.text, bg="#1b1f27", fg="#f4f6f8",
+                       font=("TkDefaultFont", 8), relief=tk.SOLID, bd=1,
+                       highlightbackground="#343b47", highlightthickness=1,
+                       padx=6, pady=3)
+        lbl.pack()
+
+    def leave(self, event=None):
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
+
+class FT4222DirectDriver:
+    """透過 ctypes 調用 libft4222 與 libftd2xx 直接控制 FT4222 I2C 晶片寫入 DBV 暫存器 (參考 branch fd viewer.py)"""
+
+    def __init__(self, search_dirs=None):
+        self.d2xx = None
+        self.ft4222 = None
+        self.available = False
+        self._load_libs(search_dirs or [])
+
+    def _load_libs(self, search_dirs):
+        d2xx_names = ["libftd2xx.so", "ftd2xx.dll", "libftd2xx.dylib"]
+        ft4222_names = ["libft4222.so", "LibFT4222.dll", "libft4222.dylib"]
+
+        d2xx_lib = None
+        ft4222_lib = None
+
+        rtld_mode = getattr(ctypes, "RTLD_GLOBAL", None)
+        for d in search_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            for name in d2xx_names:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    try:
+                        d2xx_lib = ctypes.CDLL(p, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(p)
+                        break
+                    except Exception:
+                        pass
+            for name in ft4222_names:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    try:
+                        ft4222_lib = ctypes.CDLL(p, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(p)
+                        break
+                    except Exception:
+                        pass
+            if d2xx_lib and ft4222_lib:
+                break
+
+        if not d2xx_lib:
+            for name in ["ftd2xx", "libftd2xx.so"]:
+                try:
+                    d2xx_lib = ctypes.CDLL(name, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(name)
+                    break
+                except Exception:
+                    pass
+
+        if not ft4222_lib:
+            for name in ["ft4222", "libft4222.so"]:
+                try:
+                    ft4222_lib = ctypes.CDLL(name, mode=rtld_mode) if rtld_mode is not None else ctypes.CDLL(name)
+                    break
+                except Exception:
+                    pass
+
+        if not d2xx_lib or not ft4222_lib:
+            return
+
+        try:
+            self.FT_CreateDeviceInfoList = d2xx_lib.FT_CreateDeviceInfoList
+            self.FT_CreateDeviceInfoList.argtypes = [ctypes.POINTER(ctypes.c_ulong)]
+            self.FT_CreateDeviceInfoList.restype = ctypes.c_ulong
+
+            self.FT_GetDeviceInfoDetail = d2xx_lib.FT_GetDeviceInfoDetail
+            self.FT_GetDeviceInfoDetail.argtypes = [
+                ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)
+            ]
+            self.FT_GetDeviceInfoDetail.restype = ctypes.c_ulong
+
+            self.FT_OpenEx = d2xx_lib.FT_OpenEx
+            self.FT_OpenEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+            self.FT_OpenEx.restype = ctypes.c_ulong
+
+            self.FT_Close = d2xx_lib.FT_Close
+            self.FT_Close.argtypes = [ctypes.c_void_p]
+            self.FT_Close.restype = ctypes.c_ulong
+
+            self.FT4222_I2CMaster_Init = ft4222_lib.FT4222_I2CMaster_Init
+            self.FT4222_I2CMaster_Init.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            self.FT4222_I2CMaster_Init.restype = ctypes.c_int
+
+            self.FT4222_I2CMaster_Reset = ft4222_lib.FT4222_I2CMaster_Reset
+            self.FT4222_I2CMaster_Reset.argtypes = [ctypes.c_void_p]
+            self.FT4222_I2CMaster_Reset.restype = ctypes.c_int
+
+            self.FT4222_I2CMaster_Write = ft4222_lib.FT4222_I2CMaster_Write
+            self.FT4222_I2CMaster_Write.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint16)
+            ]
+            self.FT4222_I2CMaster_Write.restype = ctypes.c_int
+
+            self.FT4222_UnInitialize = ft4222_lib.FT4222_UnInitialize
+            self.FT4222_UnInitialize.argtypes = [ctypes.c_void_p]
+            self.FT4222_UnInitialize.restype = ctypes.c_int
+
+            self.available = True
+        except Exception as e:
+            print(f"[DBV] FT4222 ctypes 綁定異常: {e}", file=sys.stderr)
+            self.available = False
+
+    def write_reg(self, handle, reg, val, retries=3):
+        buf = (ctypes.c_uint8 * 2)(reg, val)
+        xfer = ctypes.c_uint16(0)
+        # PANEL_ADDR_7BIT = 0x40
+        for _ in range(retries):
+            st = self.FT4222_I2CMaster_Write(handle, 0x40, buf, 2, ctypes.byref(xfer))
+            if st == 0 and xfer.value == 2:
+                return True
+            self.FT4222_I2CMaster_Reset(handle)
+            time.sleep(0.001)
+        return False
+
+    def apply_level(self, data0, data1):
+        if not self.available:
+            return 0
+        num_devs = ctypes.c_ulong(0)
+        if self.FT_CreateDeviceInfoList(ctypes.byref(num_devs)) != 0 or num_devs.value == 0:
+            return 0
+
+        success_count = 0
+        for i in range(num_devs.value):
+            flags = ctypes.c_ulong(0)
+            dev_type = ctypes.c_ulong(0)
+            dev_id = ctypes.c_ulong(0)
+            loc_id = ctypes.c_ulong(0)
+            serial = ctypes.create_string_buffer(64)
+            desc = ctypes.create_string_buffer(64)
+            dummy_h = ctypes.c_void_p(0)
+
+            st = self.FT_GetDeviceInfoDetail(
+                i, ctypes.byref(flags), ctypes.byref(dev_type),
+                ctypes.byref(dev_id), ctypes.byref(loc_id),
+                serial, desc, ctypes.byref(dummy_h)
+            )
+            if st != 0:
+                continue
+
+            desc_str = desc.value.decode("utf-8", errors="ignore")
+            if "FT4222" not in desc_str:
+                continue
+
+            # 只要 Interface A (locId & 0xF == 1 或 desc 包含 "FT4222 A")
+            if ("FT4222 A" not in desc_str) and ((loc_id.value & 0xF) != 1):
+                continue
+
+            h = ctypes.c_void_p(0)
+            if self.FT_OpenEx(ctypes.c_void_p(loc_id.value), 4, ctypes.byref(h)) != 0 or not h:
+                continue
+
+            try:
+                if self.FT4222_I2CMaster_Init(h, 400) != 0:
+                    continue
+                self.FT4222_I2CMaster_Reset(h)
+                time.sleep(0.01)
+
+                ok = True
+                for reg, val in [(0xFE, 0x62), (0x4E, data0), (0x4F, data1), (0x28, data0), (0x29, data1)]:
+                    if not self.write_reg(h, reg, val):
+                        ok = False
+                        break
+                    time.sleep(0.0002)
+
+                if ok:
+                    success_count += 1
+            finally:
+                self.FT4222_UnInitialize(h)
+                self.FT_Close(h)
+
+        return success_count
+
+
+class DBVController:
+    """亮度控制管理器，整合 Direct Driver 與 dbv 執行檔 (參考 branch fd viewer.py)"""
+
+    def __init__(self, one_spi_dir=None):
+        self.one_spi_dir = one_spi_dir or os.path.dirname(os.path.abspath(__file__))
+        search_dirs = [
+            self.one_spi_dir,
+            "/home/auo/Desktop/CDMC/one_SPI",
+            os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
+            os.getcwd(),
+        ]
+        self.driver = FT4222DirectDriver(search_dirs)
+
+    def apply_level(self, level):
+        if level < 1:
+            level = 1
+        elif level > LEVEL_COUNT:
+            level = LEVEL_COUNT
+
+        entry = DBV_LEVELS[level - 1]
+        data0, data1 = entry["data0"], entry["data1"]
+        nits_str = f" ({entry.get('nits', '')})" if entry.get("nits") else ""
+
+        # 1. 優先嘗試 ctypes Direct FT4222
+        if self.driver.available:
+            try:
+                cnt = self.driver.apply_level(data0, data1)
+                if cnt > 0:
+                    print(f"[DBV] Direct FT4222 套用成功: 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{nits_str} [{cnt} 片]")
+                    return True
+            except Exception as e:
+                print(f"[DBV] Direct FT4222 異常: {e}", file=sys.stderr)
+
+        # 2. 嘗試呼叫 dbv 執行檔 (設定 cwd 與 LD_LIBRARY_PATH)
+        sub_env = dict(os.environ)
+        sub_env["LD_LIBRARY_PATH"] = f"{self.one_spi_dir}:{sub_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        dbv_candidates = [
+            os.path.join(self.one_spi_dir, "dbv"),
+            "/home/auo/Desktop/CDMC/one_SPI/dbv",
+            "dbv",
+        ]
+        for dbv_path in dbv_candidates:
+            if os.path.isfile(dbv_path) and os.access(dbv_path, os.X_OK):
+                try:
+                    res = subprocess.run([dbv_path, "--set", str(level)],
+                                         cwd=self.one_spi_dir, env=sub_env,
+                                         capture_output=True, text=True, timeout=3.0)
+                    if res.returncode == 0:
+                        print(f"[DBV] 執行檔套用成功: {res.stdout.strip()}", flush=True)
+                        return True
+                    else:
+                        err_out = (res.stderr or res.stdout or "").strip()
+                        print(f"[DBV] 執行檔返回碼 {res.returncode}: {err_out}", file=sys.stderr, flush=True)
+                except Exception as e:
+                    print(f"[DBV] 呼叫執行檔異常: {e}", file=sys.stderr, flush=True)
+
+                try:
+                    res = subprocess.run(["sudo", "-n", dbv_path, "--set", str(level)],
+                                         cwd=self.one_spi_dir, env=sub_env,
+                                         capture_output=True, text=True, timeout=3.0)
+                    if res.returncode == 0:
+                        print(f"[DBV] sudo 執行檔套用成功: {res.stdout.strip()}", flush=True)
+                        return True
+                except Exception:
+                    pass
+
+        # 3. 模擬 / 無硬體連接時記錄輸出
+        print(f"[DBV 警告] 硬體無法套用亮度(Direct/dbv 皆失敗)，僅記錄: 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{nits_str}", file=sys.stderr, flush=True)
+        return False
+
+
+def try_send_level_to_existing(level, host="127.0.0.1", port=DEFAULT_PORT):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.5)
+        s.connect((host, port))
+        msg = f"LEVEL {level}\n".encode("utf-8")
+        s.sendall(msg)
+        res = s.recv(1024)
+        s.close()
+        return b"OK" in res
+    except Exception:
+        return False
+
+
 class MarkedSlider(tk.Frame):
     """
     整合 tk.Scale 與下方的刻度標籤畫布 (tk.Canvas)，
@@ -439,7 +768,7 @@ class MarkedSlider(tk.Frame):
 
 
 class RGBFullscreenApp:
-    def __init__(self, root, initial_r=0, initial_g=0, initial_b=0, hide_panel=False, hide_cursor=True):
+    def __init__(self, root, initial_r=0, initial_g=0, initial_b=0, hide_panel=False, hide_cursor=True, initial_level=1):
         self.root = root
         self.root.title("RGB 全畫面顏色檢視器")
         
@@ -477,18 +806,46 @@ class RGBFullscreenApp:
         self.root.bind("<M>", self.toggle_cursor)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        # 面板狀態與位置記憶 (加寬與加高以容納 FD Pattern 快捷按鈕)
+        # 防迴圈與生命週期旗標 (必須在啟動 _dbv_thread 前初始化)
+        self._updating = True
+        self._running = True
+        self.server_sock = None
+
+        # 亮度控制狀態 (1 ~ 5 檔，參考 branch fd viewer.py)
+        self.brightness_level = max(1, min(LEVEL_COUNT, int(initial_level)))
+        self.dbv = DBVController(one_spi_dir=os.path.dirname(os.path.abspath(__file__)))
+        self._dbv_lock = threading.Lock()
+        self._dbv_event = threading.Event()
+        self._pending_dbv_level = None
+        self._force_dbv = False
+        self._last_hardware_level = None
+        self._dbv_thread = threading.Thread(target=self._dbv_worker, daemon=True)
+        self._dbv_thread.start()
+
+        # 鍵盤 1~5 切換亮度檔位 (不衝突純數字輸入，因為 Entry 會有 Focus)
+        def _handle_num_key(e, lv):
+            if hasattr(self, "entries") and any(e.widget == w for w in self.entries.values()):
+                return
+            self.set_brightness_level(lv, user_triggered=True, force=True)
+
+        for lv in range(1, LEVEL_COUNT + 1):
+            self.root.bind(str(lv), lambda e, l=lv: _handle_num_key(e, l))
+
+        def _handle_arrow_key(e, step):
+            if hasattr(self, "entries") and any(e.widget == w for w in self.entries.values()):
+                return
+            self.adjust_brightness(step)
+
+        self.root.bind("<Up>", lambda e: _handle_arrow_key(e, 1))
+        self.root.bind("<Down>", lambda e: _handle_arrow_key(e, -1))
+
+        # 面板狀態與位置記憶 (加寬與加高以容納 DBV 亮度與 FD Pattern 快捷按鈕)
         self.is_panel_visible = True
         self.panel_x = 80
         self.panel_y = 80
         self.panel_w = 540
-        self.panel_h = 420
+        self.panel_h = 460
         self.current_fd_idx = 0
-
-        # 防迴圈旗標
-        self._updating = True
-        self._running = True
-        self.server_sock = None
 
         # 數值變數
         self.r_var = tk.StringVar(value=str(max(0, min(255, int(initial_r)))))
@@ -502,7 +859,7 @@ class RGBFullscreenApp:
         # 頂部把手 (用於拖曳)
         self.drag_handle = tk.Label(
             self.control_frame,
-            text="RGB 控制 (按住拖曳 / Ctrl 開關 / [ ] 灰階 / P FD / T 測試圖 / M 滑鼠)",
+            text="RGB 控制 (按住拖曳 / Ctrl 開關 / [ ] 灰階 / 1~5 亮度 / P FD / T 測試圖 / M 滑鼠)",
             bg="#505050",
             fg="white",
             font=("Arial", 10, "bold"),
@@ -608,6 +965,44 @@ class RGBFullscreenApp:
             btn.pack(side=tk.LEFT, padx=1, expand=True, fill=tk.X)
             self.preset_buttons[val] = btn
 
+        # DBV 亮度檔位快捷列 (1~5 檔: 2000nits, 800nits, 500nits, 200nits, 100nits)
+        dbv_row = tk.Frame(self.body_frame, bg="#f0f0f0")
+        dbv_row.pack(fill=tk.X, pady=(2, 1))
+
+        dbv_lbl = tk.Label(
+            dbv_row,
+            text="DBV:",
+            font=("Arial", 9, "bold"),
+            bg="#f0f0f0",
+            width=4,
+            anchor="w"
+        )
+        dbv_lbl.pack(side=tk.LEFT)
+
+        dbv_container = tk.Frame(dbv_row, bg="#f0f0f0")
+        dbv_container.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.dbv_buttons = {}
+        for entry in DBV_LEVELS:
+            lv = entry["level"]
+            nits_val = entry.get("nits", f"第 {lv} 檔")
+            btn = tk.Button(
+                dbv_container,
+                text=f"{lv}:{nits_val}",
+                font=("Arial", 8),
+                fg="#bf360c",
+                bg="#ffffff",
+                relief=tk.RAISED,
+                bd=1,
+                padx=2,
+                pady=1,
+                cursor="hand2",
+                command=lambda l=lv: self.set_brightness_level(l, user_triggered=True, force=True)
+            )
+            btn.pack(side=tk.LEFT, padx=1, expand=True, fill=tk.X)
+            Tooltip(btn, f"第 {lv} 檔 ({nits_val}): 0x{entry['data0']:02X}, 0x{entry['data1']:02X}")
+            self.dbv_buttons[lv] = btn
+
         # 色碼資訊列
         self.info_label = tk.Label(
             self.body_frame,
@@ -683,6 +1078,7 @@ class RGBFullscreenApp:
         # 初始化完成
         self._updating = False
         self.update_color()
+        self.highlight_dbv_buttons(self.brightness_level)
 
     def build_test_buttons(self):
         """依據 test 目錄中的圖檔動態建立測試圖快捷按鈕"""
@@ -771,7 +1167,7 @@ class RGBFullscreenApp:
             self.pure_button = pure_btn
 
             extra_h = pr * 26
-            new_h = max(420, 420 + extra_h)
+            new_h = max(460, 460 + extra_h)
             if new_h != self.panel_h:
                 self.panel_h = new_h
                 if self.is_panel_visible:
@@ -924,8 +1320,12 @@ class RGBFullscreenApp:
                 self.control_frame.lift()
 
             fname = os.path.basename(path)
+            bright_tag = ""
+            if hasattr(self, "brightness_level"):
+                entry = DBV_LEVELS[self.brightness_level - 1]
+                bright_tag = f" | DBV: {entry['nits']}"
             if hasattr(self, "info_label"):
-                self.info_label.config(text=f"BMP: {fname} ({w}x{h})")
+                self.info_label.config(text=f"BMP: {fname} ({w}x{h}){bright_tag}")
             print(f"[RGB_tool] 顯示 BMP 圖片: {path} ({w}x{h})")
 
             # 若為 test 資料夾中的圖檔且尚未建立按鈕，動態重建按鈕
@@ -1019,6 +1419,66 @@ class RGBFullscreenApp:
             else:
                 btn.config(bg="#ffffff", fg="#1a237e", relief=tk.RAISED)
 
+    # ---------- DBV 亮度控制 (1~5 檔，參考 branch fd viewer.py) ----------
+    def _dbv_worker(self):
+        while getattr(self, "_running", False):
+            self._dbv_event.wait(timeout=0.2)
+            if not getattr(self, "_running", False):
+                break
+            with self._dbv_lock:
+                target = self._pending_dbv_level
+                force = self._force_dbv
+                self._pending_dbv_level = None
+                self._force_dbv = False
+                self._dbv_event.clear()
+            if target is not None:
+                if force or (target != self._last_hardware_level):
+                    if self.dbv.apply_level(target):
+                        self._last_hardware_level = target
+
+    def set_brightness_level(self, level, user_triggered=False, force=False):
+        level = max(1, min(LEVEL_COUNT, int(level)))
+        self.brightness_level = level
+        self.highlight_dbv_buttons(level)
+
+        with self._dbv_lock:
+            if force:
+                self._force_dbv = True
+            if force or (self._last_hardware_level != level):
+                self._pending_dbv_level = level
+                self._dbv_event.set()
+
+        return "break"
+
+    def adjust_brightness(self, step):
+        """
+        step > 0: 變亮 (往第 1 檔最亮方向調整)
+        step < 0: 變暗 (往第 5 檔最暗方向調整)
+        """
+        if step > 0:
+            target = max(1, self.brightness_level - 1)
+        else:
+            target = min(LEVEL_COUNT, self.brightness_level + 1)
+        return self.set_brightness_level(target, user_triggered=True, force=True)
+
+    def highlight_dbv_buttons(self, active_level):
+        if not hasattr(self, "dbv_buttons"):
+            return
+        for lv, btn in self.dbv_buttons.items():
+            if lv == active_level:
+                btn.config(bg="#e64a19", fg="#ffffff", relief=tk.SUNKEN)
+            else:
+                btn.config(bg="#ffffff", fg="#bf360c", relief=tk.RAISED)
+        if hasattr(self, "info_label"):
+            if not self.is_showing_bmp:
+                self.update_color()
+            elif self.current_bmp_path:
+                w = self.current_bmp_photo.width() if self.current_bmp_photo else 0
+                h = self.current_bmp_photo.height() if self.current_bmp_photo else 0
+                fname = os.path.basename(self.current_bmp_path)
+                entry = DBV_LEVELS[active_level - 1]
+                self.info_label.config(text=f"BMP: {fname} ({w}x{h}) | DBV: {entry['nits']}")
+
     def set_grayscale(self, val):
         """一鍵同步設定 R, G, B 為同一個特殊灰階"""
         self.set_rgb(val, val, val)
@@ -1068,11 +1528,17 @@ class RGBFullscreenApp:
         tag = ""
         if r == g == b and r in SPECIAL_GRAYS:
             tag = f" [特殊灰階 {r}]"
-        self.info_label.config(text=f"HEX: {hex_color.upper()} | RGB: ({r}, {g}, {b}){tag}")
+        bright_tag = ""
+        if hasattr(self, "brightness_level"):
+            entry = DBV_LEVELS[self.brightness_level - 1]
+            bright_tag = f" | DBV: 第 {self.brightness_level} 檔 ({entry['nits']})"
+        self.info_label.config(text=f"HEX: {hex_color.upper()} | RGB: ({r}, {g}, {b}){tag}{bright_tag}")
         self.highlight_presets(r, g, b)
 
     def on_close(self):
         self._running = False
+        if hasattr(self, "_dbv_event"):
+            self._dbv_event.set()
         if self.server_sock:
             try:
                 self.server_sock.close()
@@ -1125,6 +1591,30 @@ class RGBFullscreenApp:
                             self.root.after(0, self.show_pure_color)
                         except Exception:
                             pass
+                        conn.sendall(b"OK\n")
+                    elif len(parts) >= 2 and parts[0].upper() in ("DBV", "BRIGHTNESS", "LEVEL"):
+                        sub = parts[1].upper()
+                        if sub == "UP":
+                            self.root.after(0, self.adjust_brightness, 1)
+                            conn.sendall(b"OK\n")
+                        elif sub == "DOWN":
+                            self.root.after(0, self.adjust_brightness, -1)
+                            conn.sendall(b"OK\n")
+                        else:
+                            try:
+                                lv = int(parts[1])
+                                if 1 <= lv <= LEVEL_COUNT:
+                                    self.root.after(0, self.set_brightness_level, lv, True, True)
+                                    conn.sendall(b"OK\n")
+                                else:
+                                    conn.sendall(b"ERR\n")
+                            except ValueError:
+                                conn.sendall(b"ERR\n")
+                    elif parts[0].upper() in ("DBV_UP", "BRIGHT_UP"):
+                        self.root.after(0, self.adjust_brightness, 1)
+                        conn.sendall(b"OK\n")
+                    elif parts[0].upper() in ("DBV_DOWN", "BRIGHT_DOWN"):
+                        self.root.after(0, self.adjust_brightness, -1)
                         conn.sendall(b"OK\n")
                     elif len(parts) >= 3 and parts[0].lstrip("-").isdigit():
                         r, g, b = int(parts[0]), int(parts[1]), int(parts[2])
@@ -1222,6 +1712,51 @@ def try_send_bmp_to_existing(target, host="127.0.0.1", port=DEFAULT_PORT):
         return False
 
 
+def ensure_display_env():
+    """在 Linux/X11 環境下，若未設定 $DISPLAY，嘗試自動探測本機 X display 與 Xauthority (參考 branch fd viewer.py)"""
+    if sys.platform.startswith("win"):
+        return
+    if not os.environ.get("DISPLAY"):
+        found_disp = None
+        x11_dir = "/tmp/.X11-unix"
+        if os.path.isdir(x11_dir):
+            try:
+                files = os.listdir(x11_dir)
+                if "X1" in files:
+                    found_disp = ":1"
+                elif "X0" in files:
+                    found_disp = ":0"
+                else:
+                    for f in sorted(files):
+                        if f.startswith("X") and f[1:].isdigit():
+                            found_disp = f":{f[1:]}"
+                            break
+            except Exception:
+                pass
+        os.environ["DISPLAY"] = found_disp if found_disp else ":1"
+
+    if not os.environ.get("XAUTHORITY"):
+        candidates = [
+            os.path.expanduser("~/.Xauthority"),
+            "/home/auo/.Xauthority",
+            "/root/.Xauthority",
+        ]
+        if os.path.isdir("/run/user"):
+            try:
+                for uid in sorted(os.listdir("/run/user")):
+                    candidates.append(f"/run/user/{uid}/.Xauthority")
+                    candidates.append(f"/run/user/{uid}/gdm/Xauthority")
+            except Exception:
+                pass
+        for cand in candidates:
+            try:
+                if os.path.isfile(cand) and os.access(cand, os.R_OK):
+                    os.environ["XAUTHORITY"] = cand
+                    break
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     try:
         verify_script_path()
@@ -1233,6 +1768,8 @@ if __name__ == "__main__":
     hide_panel = False
     bmp_target = None
     hide_cursor = True  # 預設不顯示滑鼠游標
+    level_specified = None
+    initial_level = 1
 
     # 檢查是否有指定顯示/隱藏滑鼠參數
     if "--show-cursor" in sys.argv:
@@ -1241,6 +1778,38 @@ if __name__ == "__main__":
     elif "--hide-cursor" in sys.argv:
         hide_cursor = True
         sys.argv.remove("--hide-cursor")
+
+    # 檢查是否有 --level / -l / --dbv / --set 亮度參數
+    argv_copy = list(sys.argv)
+    for idx, arg in enumerate(argv_copy[1:], 1):
+        if arg in ("--level", "-l", "--dbv", "--set") and idx < len(argv_copy) - 1:
+            try:
+                level_specified = int(argv_copy[idx + 1])
+                initial_level = level_specified
+                has_args = True
+                if arg in sys.argv:
+                    sys.argv.remove(arg)
+                if argv_copy[idx + 1] in sys.argv:
+                    sys.argv.remove(argv_copy[idx + 1])
+                break
+            except ValueError:
+                pass
+
+    # 若指定亮度且無其他圖檔/純色需求，檢查是否有執行中實例或直接硬體套用
+    if level_specified is not None:
+        if try_send_level_to_existing(level_specified):
+            print(f"[RGB_tool] 亮度指令 (LEVEL {level_specified}) 已成功轉發至運行中的實例 (Port {DEFAULT_PORT})")
+            if not any(a.lower().endswith(".bmp") for a in sys.argv[1:]) and len(sys.argv) <= 1:
+                sys.exit(0)
+        elif len(sys.argv) <= 1:
+            print(f"[RGB_tool] 偵測到無運行中的 GUI，直接透過 DBVController 套用第 {level_specified} 檔亮度...")
+            dbv_ctrl = DBVController()
+            if dbv_ctrl.apply_level(level_specified):
+                print(f"[RGB_tool] 亮度第 {level_specified} 檔已直接套用成功。")
+                sys.exit(0)
+            else:
+                print(f"[RGB_tool 錯誤] 亮度第 {level_specified} 檔直接套用失敗！", file=sys.stderr)
+                sys.exit(1)
 
     # 檢查是否有 BMP 相關參數
     for idx, arg in enumerate(sys.argv[1:], 1):
@@ -1359,9 +1928,22 @@ if __name__ == "__main__":
         if try_send_to_existing(init_r, init_g, init_b):
             sys.exit(0)
 
-    root = tk.Tk()
-    app = RGBFullscreenApp(root, initial_r=init_r, initial_g=init_g, initial_b=init_b, hide_panel=hide_panel, hide_cursor=hide_cursor)
+    ensure_display_env()
+    try:
+        root = tk.Tk()
+    except tk.TclError as e:
+        print(f"[RGB_tool 錯誤] 無法初始化圖形視窗 (X11 Display 失敗): {e}", file=sys.stderr)
+        print("可能原因與解決方式：", file=sys.stderr)
+        print("  1. 透過 SSH 連線：", file=sys.stderr)
+        print("     - 若欲顯示於 Ubuntu 本機實體螢幕：請在終端執行 export DISPLAY=:1 (或 export DISPLAY=:0)", file=sys.stderr)
+        print("       (若有權限問題，請加上 export XAUTHORITY=/home/auo/.Xauthority)", file=sys.stderr)
+        print("     - 若欲顯示於遠端電腦：請使用 ssh -X auo@<ip> 啟用 X11 轉發", file=sys.stderr)
+        sys.exit(1)
+
+    app = RGBFullscreenApp(root, initial_r=init_r, initial_g=init_g, initial_b=init_b, hide_panel=hide_panel, hide_cursor=hide_cursor, initial_level=initial_level)
     app.start_ipc_server()
+    if level_specified is not None:
+        app.root.after(50, lambda: app.set_brightness_level(initial_level, force=True))
     if bmp_target:
         app.root.after(50, lambda: app.show_bmp(bmp_target))
     root.mainloop()
