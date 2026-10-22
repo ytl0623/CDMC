@@ -956,7 +956,15 @@ int main() {
             // 1. 重置面板硬體 (I2C + Gamma)
             bool ok = do_panel_init("RESET_I2C_INIT");
 
-            // 2. 同步重設 CDMC 開關為 OFF
+            // 2. 執行自動化校正流程與重啟主程式 (/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh demura)
+            if (ok) {
+                fprintf(stderr, "[ACT ] 面板硬體初始化成功，同步執行自動化校正流程 (demura)...\n");
+                ok = sync_auto_pipeline(PIPELINE_MODE_DEMURA);
+            } else {
+                fprintf(stderr, "[ERR ] 面板硬體初始化失敗 (RESET_I2C_INIT)\n");
+            }
+
+            // 3. 同步重設 CDMC 開關為 OFF
             g_demura_enabled = false;
             notify_gpu_cdmc(false);
 
