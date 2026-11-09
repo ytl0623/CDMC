@@ -176,6 +176,22 @@ static bool ParseBin(const std::string& binPath, PanelMaps& pm, int rows = DEFAU
         return false;
     }
 
+    bool is_all_ff = true;
+    bool is_all_zero = true;
+    for (size_t i = 0; i < expectedSize; ++i) {
+        if (data[i] != 0xFF) is_all_ff = false;
+        if (data[i] != 0x00) is_all_zero = false;
+        if (!is_all_ff && !is_all_zero) break;
+    }
+    if (is_all_ff) {
+        std::cerr << "[ERROR] Demura BIN data is all 0xFF (blank/corrupted): " << binPath << "\n";
+        return false;
+    }
+    if (is_all_zero) {
+        std::cerr << "[ERROR] Demura BIN data is all 0x00 (blank/corrupted): " << binPath << "\n";
+        return false;
+    }
+
     // Section 0: R_Index, Section 1: G_Index, Section 2: B_Index
     std::vector<uint16_t> indices[3];
     size_t off = 0;

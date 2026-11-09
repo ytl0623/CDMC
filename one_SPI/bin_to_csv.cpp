@@ -82,6 +82,23 @@ int main(int argc, char *argv[])
         free(data);
         return 1;
     }
+
+    // 檢查資料是否全為 0xFF 或全為 0x00 (無效數據拒絕轉檔)
+    bool is_all_ff = true, is_all_zero = true;
+    for (size_t i = 0; i < (size_t)totalBytes; i++) {
+        if (data[i] != 0xFF) is_all_ff = false;
+        if (data[i] != 0x00) is_all_zero = false;
+    }
+    if (is_all_ff) {
+        fprintf(stderr, "[錯誤] %s 資料全為 0xFF (空白/損壞)，拒絕轉檔！\n", filePath);
+        free(data);
+        return 1;
+    }
+    if (is_all_zero) {
+        fprintf(stderr, "[錯誤] %s 資料全為 0x00，拒絕轉檔！\n", filePath);
+        free(data);
+        return 1;
+    }
 ///////////////////////////////////////////////////////////////////////////
     // 還原 1024 點 table (與前一版相同邏輯)
     long bitPos = 0;

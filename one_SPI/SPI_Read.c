@@ -538,6 +538,8 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
 
     /* 2. 核心讀取迴圈 (Single SPI CMD 0x03 讀取純資料區段) */
     int read_ok = 1;
+    bool is_all_ff = true;
+    bool is_all_zero = true;
     uint8_t read_cmd[4];
     uint32_t dataSize = (doChecksum && flashSize >= 4) ? (flashSize - 4) : flashSize;
 
@@ -574,9 +576,12 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
         }
         szTransferred = szRead;
 
-        /* 累加資料區 Checksum 並寫入輸出檔案 */
-        for (uint32_t i = 0; i < szTransferred; i++)
+        /* 累加資料區 Checksum 並寫入輸出檔案，同時檢驗是否全 FF / 全 00 */
+        for (uint32_t i = 0; i < szTransferred; i++) {
+            if (read_buf[i] != 0xFF) is_all_ff = false;
+            if (read_buf[i] != 0x00) is_all_zero = false;
             checksum32 += read_buf[i];
+        }
         fwrite(read_buf, 1, szTransferred, fp);
 
         if ((addr % (512 * 1024)) == 0 || (addr + szTransferred >= dataSize))
@@ -637,8 +642,22 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
     }
 
     bool pass = read_ok;
+    if (is_all_ff) {
+        LogMsg(m->name, "[錯誤] 讀取之 Flash 資料全為 0xFF (空白未燒錄或通訊異常)！\n");
+        pass = false;
+    }
+    if (is_all_zero || checksum32 == 0) {
+        LogMsg(m->name, "[錯誤] 讀取之 Flash 資料全為 0x00 或 Checksum 為 0 (未燒錄或匯流排接地短路)！\n");
+        pass = false;
+    }
     if (strictChecksum && !ck_match)
         pass = false;
+
+    if (!pass) {
+        unlink(outFilename);
+        if (compatFilename && compatFilename[0] != '\0')
+            unlink(compatFilename);
+    }
 
     LogMsg(m->name, "---------------- 總結 ----------------\n");
     LogMsg(m->name, "輸出檔案     : %s\n", outFilename);
@@ -663,8 +682,8 @@ static int ProcessReadPanel(int panelIdx, const char *outFilename,
     }
     else
     {
-        LogMsg(m->name, "讀取狀態     : [ FAIL ] %s\n",
-               (!read_ok) ? "(SPI傳輸失敗)" : "(嚴格 Checksum 不相符)");
+        const char *fail_reason = (!read_ok) ? "(SPI傳輸失敗)" : (is_all_ff ? "(全為 0xFF 空白)" : ((is_all_zero || checksum32 == 0) ? "(全為 0x00 或 Checksum為0)" : "(嚴格 Checksum 不相符)"));
+        LogMsg(m->name, "讀取狀態     : [ FAIL ] %s (已清除無效輸出檔)\n", fail_reason);
         LogMsg(m->name, "--------------------------------------\n");
         return 1;
     }
