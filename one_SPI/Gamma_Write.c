@@ -40,6 +40,7 @@ gcc -O2 -Wall -o Gamma_Write Gamma_Write.c \
 
 #include "ftd2xx.h"
 #include "libft4222.h"
+#include "ft4222_lock.h"
 
 /* ======================================================================
    高精度計時輔助函式 (CLOCK_MONOTONIC，精度達奈秒/微秒級)
@@ -915,12 +916,17 @@ int main(int argc, char *argv[])
         for (i = 0; i < PANEL_COUNT; i++)
             selected[i] = true;
 
+    int ft_lock_fd = ft4222_lock_acquire("Gamma_Write");
     if (EnumerateChipsStable(selectAll ? NULL : selected) <= 0 && !g_dryRun)
+    {
+        ft4222_lock_release(ft_lock_fd);
         return 0xFF;
+    }
 
     if (doList)
     {
         ListPanels();
+        ft4222_lock_release(ft_lock_fd);
         return 0;
     }
 
@@ -939,6 +945,7 @@ int main(int argc, char *argv[])
         if (chosen == 0)
         {
             printf("[錯誤] 沒有選到任何 panel\n");
+            ft4222_lock_release(ft_lock_fd);
             return 0xFF;
         }
 
@@ -997,6 +1004,8 @@ int main(int argc, char *argv[])
                 printf(" %s", g_panelMap[i].name);
         printf("\n");
     }
+
+    ft4222_lock_release(ft_lock_fd);
 
     struct timespec tMainEnd = TimeNow();
     printf("操作完成, 程式總執行時間: %.6f 秒 (%.3f ms)。\n",

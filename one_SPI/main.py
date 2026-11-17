@@ -8,6 +8,38 @@ import re
 import time
 import subprocess
 import ctypes
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+FT4222_LOCK_PATH = "/tmp/ft4222.lock"
+FT4222_LOCK_ENV = "FT4222_LOCK_HELD"
+
+
+@contextmanager
+def ft4222_file_lock():
+    """取得與 cdmc.service / fd-gpio.service 共用的 FT4222 檔案互斥鎖"""
+    if fcntl is None or os.environ.get(FT4222_LOCK_ENV) == "1":
+        yield
+        return
+
+    fd = os.open(FT4222_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        try:
+            os.fchmod(fd, 0o666)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 # 確保動態函式庫路徑 (libft4222.so, libftd2xx.so)
 _one_spi_dir = os.path.dirname(os.path.abspath(__file__))
@@ -526,26 +558,31 @@ class DBVController:
         data0, data1 = entry["data0"], entry["data1"]
         nits_str = f" ({entry.get('nits', '')})" if entry.get("nits") else ""
 
-        # 1. 優先嘗試 ctypes Direct FT4222
-        if self.driver.available:
-            try:
-                cnt = self.driver.apply_level(data0, data1)
-                if cnt > 0:
-                    print(f"[DBV] Direct FT4222 套用成功: 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{nits_str} [{cnt} 片]")
-                    return True
-            except Exception as e:
-                print(f"[DBV] Direct FT4222 異常: {e}", file=sys.stderr)
-
-        # 2. 嘗試呼叫 dbv 執行檔 (設定 cwd 與 LD_LIBRARY_PATH)
         sub_env = dict(os.environ)
+        sub_env[FT4222_LOCK_ENV] = "1"
         sub_env["LD_LIBRARY_PATH"] = f"{self.one_spi_dir}:{sub_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
         dbv_candidates = [
-            os.path.join(self.one_spi_dir, "dbv"),
-            "/home/auo/Desktop/CDMC/one_SPI/dbv",
-            "dbv",
+            p for p in (
+                os.path.join(self.one_spi_dir, "dbv"),
+                "/home/auo/Desktop/CDMC/one_SPI/dbv",
+                "dbv",
+            )
+            if os.path.isfile(p) and os.access(p, os.X_OK)
         ]
-        for dbv_path in dbv_candidates:
-            if os.path.isfile(dbv_path) and os.access(dbv_path, os.X_OK):
+
+        with ft4222_file_lock():
+            # 1. 優先嘗試 ctypes Direct FT4222
+            if self.driver.available:
+                try:
+                    cnt = self.driver.apply_level(data0, data1)
+                    if cnt > 0:
+                        print(f"[DBV] Direct FT4222 套用成功: 第 {level} 檔 -> 2862h=0x{data0:02X}, 2962h=0x{data1:02X}{nits_str} [{cnt} 片]")
+                        return True
+                except Exception as e:
+                    print(f"[DBV] Direct FT4222 異常: {e}", file=sys.stderr)
+
+            # 2. 嘗試直接呼叫 dbv 執行檔 (設定 cwd 與 LD_LIBRARY_PATH)
+            for dbv_path in dbv_candidates:
                 try:
                     res = subprocess.run([dbv_path, "--set", str(level)],
                                          cwd=self.one_spi_dir, env=sub_env,
@@ -559,9 +596,15 @@ class DBVController:
                 except Exception as e:
                     print(f"[DBV] 呼叫執行檔異常: {e}", file=sys.stderr, flush=True)
 
+        # 2b. 若非 root 且直接執行失敗，於鎖外呼叫 sudo -n dbv（避免 sudo env_reset 清掉鎖旗標造成自我死鎖）
+        if getattr(os, "geteuid", lambda: 0)() != 0:
+            sudo_env = dict(os.environ)
+            sudo_env.pop(FT4222_LOCK_ENV, None)
+            sudo_env["LD_LIBRARY_PATH"] = f"{self.one_spi_dir}:{sudo_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+            for dbv_path in dbv_candidates:
                 try:
                     res = subprocess.run(["sudo", "-n", dbv_path, "--set", str(level)],
-                                         cwd=self.one_spi_dir, env=sub_env,
+                                         cwd=self.one_spi_dir, env=sudo_env,
                                          capture_output=True, text=True, timeout=3.0)
                     if res.returncode == 0:
                         print(f"[DBV] sudo 執行檔套用成功: {res.stdout.strip()}", flush=True)
@@ -1713,27 +1756,10 @@ def try_send_bmp_to_existing(target, host="127.0.0.1", port=DEFAULT_PORT):
 
 
 def ensure_display_env():
-    """在 Linux/X11 環境下，若未設定 $DISPLAY，嘗試自動探測本機 X display 與 Xauthority (參考 branch fd viewer.py)"""
+    """在 Linux/X11 環境下統一鎖定 DISPLAY=:1 (GPU 模組固定使用 :1)，並探測可用之 XAUTHORITY"""
     if sys.platform.startswith("win"):
         return
-    if not os.environ.get("DISPLAY"):
-        found_disp = None
-        x11_dir = "/tmp/.X11-unix"
-        if os.path.isdir(x11_dir):
-            try:
-                files = os.listdir(x11_dir)
-                if "X1" in files:
-                    found_disp = ":1"
-                elif "X0" in files:
-                    found_disp = ":0"
-                else:
-                    for f in sorted(files):
-                        if f.startswith("X") and f[1:].isdigit():
-                            found_disp = f":{f[1:]}"
-                            break
-            except Exception:
-                pass
-        os.environ["DISPLAY"] = found_disp if found_disp else ":1"
+    os.environ["DISPLAY"] = ":1"
 
     if not os.environ.get("XAUTHORITY"):
         candidates = [
@@ -1755,6 +1781,45 @@ def ensure_display_env():
                     break
             except Exception:
                 pass
+
+
+def create_tk_root():
+    """建立 tk.Tk()；統一使用 DISPLAY=:1，若預設 XAUTHORITY 連線失敗則自動探測可用憑證"""
+    ensure_display_env()
+    try:
+        return tk.Tk()
+    except tk.TclError as first_err:
+        if sys.platform.startswith("win"):
+            raise first_err
+
+        disp = ":1"
+        xauth_cands = [None]
+        if os.environ.get("XAUTHORITY"):
+            xauth_cands.append(os.environ["XAUTHORITY"])
+        if os.path.isdir("/run/user"):
+            try:
+                for uid in sorted(os.listdir("/run/user")):
+                    for p in (f"/run/user/{uid}/gdm/Xauthority", f"/run/user/{uid}/.Xauthority"):
+                        if os.path.isfile(p) and os.access(p, os.R_OK) and p not in xauth_cands:
+                            xauth_cands.append(p)
+            except Exception:
+                pass
+        for p in (os.path.expanduser("~/.Xauthority"), "/home/auo/.Xauthority", "/root/.Xauthority"):
+            if os.path.isfile(p) and os.access(p, os.R_OK) and p not in xauth_cands:
+                xauth_cands.append(p)
+
+        last_err = first_err
+        os.environ["DISPLAY"] = disp
+        for xauth in xauth_cands:
+            if xauth is None:
+                os.environ.pop("XAUTHORITY", None)
+            else:
+                os.environ["XAUTHORITY"] = xauth
+            try:
+                return tk.Tk()
+            except tk.TclError as e:
+                last_err = e
+        raise last_err
 
 
 if __name__ == "__main__":
@@ -1928,9 +1993,8 @@ if __name__ == "__main__":
         if try_send_to_existing(init_r, init_g, init_b):
             sys.exit(0)
 
-    ensure_display_env()
     try:
-        root = tk.Tk()
+        root = create_tk_root()
     except tk.TclError as e:
         print(f"[RGB_tool 錯誤] 無法初始化圖形視窗 (X11 Display 失敗): {e}", file=sys.stderr)
         print("可能原因與解決方式：", file=sys.stderr)

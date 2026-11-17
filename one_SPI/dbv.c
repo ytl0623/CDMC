@@ -29,6 +29,7 @@ gcc -Wall -O2 dbv.c -o dbv \
 
 #include "ftd2xx.h"
 #include "libft4222.h"
+#include "ft4222_lock.h"
 
 /* ================================================================== */
 /* 旋鈕端設定 (Jetson 內建 I2C)                                        */
@@ -699,14 +700,20 @@ int main(int argc, char *argv[])
     }
 
     /* ---------- 列舉 FT4222 ---------- */
-    if (EnumerateChipsStable() <= 0)
+    int ft_lock_fd = (setLevel >= 1 || doOnce || doList)
+                     ? ft4222_lock_acquire("dbv")
+                     : -1;
+    if (EnumerateChipsStable() <= 0) {
+        ft4222_lock_release(ft_lock_fd);
         return EXIT_FAILURE;
+    }
 
     for (i = 0; i < g_panelCount; i++)
         g_panel[i].selected = selAll ? g_panel[i].hasA : wantPanel[i];
 
     if (doList) {
         ListPanels();
+        ft4222_lock_release(ft_lock_fd);
         return 0;
     }
 
@@ -715,6 +722,7 @@ int main(int argc, char *argv[])
     /* ---------- 開啟面板 I2C ---------- */
     if (OpenSelectedPanels() <= 0) {
         fprintf(stderr, "[錯誤] 沒有任何面板成功開啟\n");
+        ft4222_lock_release(ft_lock_fd);
         return EXIT_FAILURE;
     }
 
@@ -722,12 +730,14 @@ int main(int argc, char *argv[])
     if (setLevel >= 1) {
         ret = (ApplyLevel(setLevel) > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
         CloseAllPanels();
+        ft4222_lock_release(ft_lock_fd);
         return ret;
     }
 
     /* ---------- 開啟旋鈕 ---------- */
     if (KnobInit() < 0) {
         CloseAllPanels();
+        ft4222_lock_release(ft_lock_fd);
         return EXIT_FAILURE;
     }
 
@@ -758,6 +768,7 @@ int main(int argc, char *argv[])
 
         KnobDeinit();
         CloseAllPanels();
+        ft4222_lock_release(ft_lock_fd);
         return ret;
     }
 

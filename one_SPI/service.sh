@@ -41,7 +41,7 @@ SERVICES=(
     "cdmc.service|CDMC/one_SPI|After=init.service"
     "auto_pipeline.service|CDMC/one_SPI|After=init.service"
     "fd.service|CDMC/one_SPI/fd|After=auto_pipeline"
-    "fd-gpio.service|CDMC/one_SPI/fd|After=network.target"
+    "fd-gpio.service|CDMC/one_SPI/fd|After=init,auto,cdmc"
     "startup_OS_demura.service|vincent/CUDA/build_data|After=multi-user"
     "cdmc-recv.service|CDMC/one_SPI|Conflicts=cdmc.service"
 )

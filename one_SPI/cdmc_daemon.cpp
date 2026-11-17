@@ -21,6 +21,28 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 
+#include "ft4222_lock.h"
+
+struct Ft4222LockGuard {
+    int  fd;
+    bool set_env;
+
+    explicit Ft4222LockGuard(const char* caller = "cdmc_daemon") : fd(-1), set_env(false) {
+        fd = ft4222_lock_acquire(caller);
+        if (fd >= 0) {
+            setenv(FT4222_LOCK_ENV, "1", 1);
+            set_env = true;
+        }
+    }
+
+    ~Ft4222LockGuard() {
+        if (set_env) {
+            unsetenv(FT4222_LOCK_ENV);
+        }
+        ft4222_lock_release(fd);
+    }
+};
+
 static const char*   PORT           = "/dev/ttyUSB0";
 static const speed_t DEFAULT_BAUD   = B57600;
 static const speed_t HIGH_BAUD      = B3000000;
@@ -1033,15 +1055,20 @@ int main() {
             fprintf(stderr, "[ACT ] Reset\n");
             tcflush(g_fd, TCIOFLUSH);
 
-            // 1. 重置面板硬體 (I2C + Gamma)
-            bool ok = do_panel_init("RESET_I2C_INIT");
+            bool ok = false;
+            {
+                Ft4222LockGuard ft_lock("cdmc_daemon:RESET");
 
-            // 2. 執行自動化校正流程與重啟主程式 (/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh demura)
-            if (ok) {
-                fprintf(stderr, "[ACT ] 面板硬體初始化成功，同步執行自動化校正流程 (demura)...\n");
-                ok = sync_auto_pipeline(PIPELINE_MODE_DEMURA);
-            } else {
-                fprintf(stderr, "[ERR ] 面板硬體初始化失敗 (RESET_I2C_INIT)\n");
+                // 1. 重置面板硬體 (I2C + Gamma)
+                ok = do_panel_init("RESET_I2C_INIT");
+
+                // 2. 執行自動化校正流程與重啟主程式 (/home/auo/Desktop/CDMC/one_SPI/auto_pipeline.sh demura)
+                if (ok) {
+                    fprintf(stderr, "[ACT ] 面板硬體初始化成功，同步執行自動化校正流程 (demura)...\n");
+                    ok = sync_auto_pipeline(PIPELINE_MODE_DEMURA);
+                } else {
+                    fprintf(stderr, "[ERR ] 面板硬體初始化失敗 (RESET_I2C_INIT)\n");
+                }
             }
 
             // 3. 同步重設 CDMC 開關為 OFF
@@ -1071,21 +1098,26 @@ int main() {
 
         case CMD_SPI_WRITE: // 0x02 燒錄 BIN 到 flash (SPI_write)
         {
-            // 1. SPI_Write 動態適配面板 (單片 --panel 0/1, 雙片 --all，逾時 90 秒)
-            const char* panel_arg = get_panel_arg();
-            char spi_write_cmd[256];
-            std::snprintf(spi_write_cmd, sizeof(spi_write_cmd), "./SPI_Write %s test.bin", panel_arg);
+            bool ok = false;
+            {
+                Ft4222LockGuard ft_lock("cdmc_daemon:SPI_WRITE");
 
-            int rc = run_cmd("SPI_WRITE", spi_write_cmd, 90);
-            bool ok = (rc == 0);
+                // 1. SPI_Write 動態適配面板 (單片 --panel 0/1, 雙片 --all，逾時 90 秒)
+                const char* panel_arg = get_panel_arg();
+                char spi_write_cmd[256];
+                std::snprintf(spi_write_cmd, sizeof(spi_write_cmd), "./SPI_Write %s test.bin", panel_arg);
 
-            // 2. 【同步等待】：燒錄成功後，同步執行自動化校正流程與重啟主程式
-            //    確保 Flash 回讀、28 張 BMP 產檔與 GPU 主程式啟動完全就緒 (逾時 30 秒)
-            if (ok) {
-                fprintf(stderr, "[ACT ] SPI_Write 寫入 Flash 成功。\n");
-                ok = sync_auto_pipeline(PIPELINE_MODE_DEMURA);
-            } else {
-                fprintf(stderr, "[ERR ] SPI_Write 寫入 Flash 失敗 (code=%d)\n", rc);
+                int rc = run_cmd("SPI_WRITE", spi_write_cmd, 90);
+                ok = (rc == 0);
+
+                // 2. 【同步等待】：燒錄成功後，同步執行自動化校正流程與重啟主程式
+                //    確保 Flash 回讀、28 張 BMP 產檔與 GPU 主程式啟動完全就緒 (逾時 30 秒)
+                if (ok) {
+                    fprintf(stderr, "[ACT ] SPI_Write 寫入 Flash 成功。\n");
+                    ok = sync_auto_pipeline(PIPELINE_MODE_DEMURA);
+                } else {
+                    fprintf(stderr, "[ERR ] SPI_Write 寫入 Flash 失敗 (code=%d)\n", rc);
+                }
             }
 
             // 3. 一切完全就緒後，才回送 ACK 給上位機
@@ -1134,6 +1166,8 @@ int main() {
             bool ok = receive_dg_data(g_fd, "DG.bin");
 
             if (ok) {
+                Ft4222LockGuard ft_lock("cdmc_daemon:DG_WRITE");
+
                 // 1. DG_Write 動態適配面板 (單片 --panel 0/1, 雙片 --all，逾時 30 秒)
                 const char* panel_arg = get_panel_arg();
                 char dg_write_cmd[256];
@@ -1163,7 +1197,11 @@ int main() {
         case CMD_OTP_CHECK: // 0x06 執行 auto_pipeline.sh all
         {
             fprintf(stderr, "[ACT ] OTP Check (0x06): 執行 auto_pipeline.sh %s ...\n", PIPELINE_MODE_ALL);
-            bool ok = sync_auto_pipeline(PIPELINE_MODE_ALL, 60);
+            bool ok = false;
+            {
+                Ft4222LockGuard ft_lock("cdmc_daemon:OTP_CHECK");
+                ok = sync_auto_pipeline(PIPELINE_MODE_ALL, 60);
+            }
             delay_before_ack();
             send_result(g_fd, frame, ok);
             break;

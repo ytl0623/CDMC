@@ -40,6 +40,7 @@
 
 #include "ftd2xx.h"
 #include "libft4222.h"
+#include "ft4222_lock.h"
 
 /* ======================================================================
    高精度計時輔助函式 (CLOCK_MONOTONIC)
@@ -917,12 +918,17 @@ int main(int argc, char *argv[])
             selected[i] = true;
 
     /* ---------- 列舉裝置 ---------- */
+    int ft_lock_fd = ft4222_lock_acquire("DG_Write");
     if (EnumerateChipsStable(selectAll ? NULL : selected) <= 0)
+    {
+        ft4222_lock_release(ft_lock_fd);
         return 0xFF;
+    }
 
     if (doList)
     {
         ListPanels();
+        ft4222_lock_release(ft_lock_fd);
         return 0;
     }
 
@@ -942,6 +948,7 @@ int main(int argc, char *argv[])
         if (chosen == 0)
         {
             LogMsg(NULL, "[錯誤] 沒有選到任何 panel\n");
+            ft4222_lock_release(ft_lock_fd);
             return 0xFF;
         }
 
@@ -1000,6 +1007,8 @@ int main(int argc, char *argv[])
                 printf(" %s", g_panelMap[i].name);
         printf("\n");
     }
+
+    ft4222_lock_release(ft_lock_fd);
 
     struct timespec tMainEnd = TimeNow();
     LogMsg(NULL, "操作完成, 設備已關閉, 程式總執行時間: %.6f 秒 (%.3f ms)。\n",

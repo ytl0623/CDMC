@@ -1,0 +1,26 @@
+# sudo cp fd-gpio.service /etc/systemd/system/fd-gpio.service
+# sudo systemctl daemon-reload
+# sudo systemctl enable fd-gpio.service
+# sudo systemctl restart fd-gpio.service
+# sudo journalctl -u fd-gpio.service -f
+
+[Unit]
+Description=S06 Hardware 0x Signal Listener (I2C_Write fd)
+After=network.target systemd-udev-settle.service init.service auto_pipeline.service cdmc.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/auo/Desktop/CDMC/one_SPI/fd
+Environment="DISPLAY=:1"
+Environment="LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/python3 /home/auo/Desktop/CDMC/one_SPI/fd/gpio.py
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fd-gpio
+
+[Install]
+WantedBy=multi-user.target

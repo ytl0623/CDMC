@@ -93,11 +93,20 @@ fi
 
 cd "$CDMC_DIR"
 
+# 若已是 root 則直接執行，保留 FT4222_LOCK_HELD 等環境變數，避免 sudo env_reset 造成與 cdmc_daemon 死鎖
+run_ft4222_cmd() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
 # ─── 【步驟 2】：執行 Flash 讀取與產生補償圖 (demura / all 模式) ───────────
 if [ "$MODE" = "all" ] || [ "$MODE" = "demura" ]; then
     if [ "$WIDTH" = "1320" ] && [ "$HEIGHT" = "1036" ]; then
         echo "${LOG_PREFIX} [雙片模式 1320x1036] 執行 SPI 平行讀取雙面板 Flash..."
-        sudo ./SPI_Read --all
+        run_ft4222_cmd ./SPI_Read --all
         
         BIN_L="${CDMC_DIR}/test_LEFT.bin"
         BIN_R="${CDMC_DIR}/test_RIGHT.bin"
@@ -110,7 +119,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "demura" ]; then
 
     elif [ "$WIDTH" = "1036" ] && [ "$HEIGHT" = "660" ]; then
         echo "${LOG_PREFIX} [單片模式 1036x660] 執行 SPI 讀取單片面板 Flash..."
-        sudo ./SPI_Read --panel 0 --out test.bin
+        run_ft4222_cmd ./SPI_Read --panel 0 --out test.bin
         
         BIN_S="${CDMC_DIR}/test.bin"
 
@@ -125,7 +134,7 @@ fi
 # ─── 【步驟 3】：執行 DG Flash 回讀與產生 DG.csv (dg / all 模式) ───────────
 if [ "$MODE" = "all" ] || [ "$MODE" = "dg" ]; then
     echo "${LOG_PREFIX} [DG] 執行 DG_Read 回讀 Flash DG.bin..."
-    sudo "${DG_READ_BIN}"
+    run_ft4222_cmd "${DG_READ_BIN}"
 
     if [ -f "${CDMC_DIR}/DG.bin" ]; then
         echo "${LOG_PREFIX} [DG] 執行 bin_to_csv 解析 DG.bin 產出 DG.csv..."
