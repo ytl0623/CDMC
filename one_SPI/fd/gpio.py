@@ -3,9 +3,8 @@
 """
 S06 硬體訊號監聽服務 (參考 branch fd gpio.py)
   偵測序列埠 (/dev/ttyACM*, VID:PID = 04d8:003f) 傳入之 0x / 0y 訊號：
-  - 單按 0x       -> 取得 FT4222 互斥鎖 (/tmp/ft4222.lock) 執行 I2C_Write fd，成功後顯示 test/999.bmp
-  - 單按 0y       -> 略過
-  - 同時按 0x + 0y -> 換片重啟流程，依序重啟 init.service -> auto_pipeline.service -> cdmc.service
+  - 0x -> 取得 FT4222 互斥鎖 (/tmp/ft4222.lock) 執行 I2C_Write fd，成功後顯示 test/999.bmp
+  - 0y -> 換片重啟流程，依序重啟 init.service -> auto_pipeline.service -> cdmc.service
 """
 
 import os
@@ -44,7 +43,6 @@ FT4222_LOCK_ENV = "FT4222_LOCK_HELD"
 
 # ---------- 參數設定 ----------
 DEBOUNCE_S = 0.20                  # 單鍵防彈跳時間 (秒)
-CHORD_WINDOW_S = 0.10              # 判定 0x + 0y 同時按的時間窗口 (秒)
 I2C_TIMEOUT_S = 30.0               # I2C_Write 執行逾時 (秒)
 PROC_WAIT_TIMEOUT_S = 90.0         # 等待其他 FT4222 行程結束的最長時間 (秒)
 SERVICE_RESTART_TIMEOUT_S = 600.0  # systemctl restart 逾時 (秒)
@@ -71,9 +69,6 @@ FT4222_BUSY_PROCS = {
 _lock = threading.Lock()
 _serials_lock = threading.Lock()
 _active_serials = {}                    # dev -> serial.Serial 實例
-_pending_key = None                     # 時間窗口內暫存的首鍵 ("0X" 或 "0Y")
-_pending_source = None                  # 暫存首鍵來源裝置
-_timer = None                           # 單鍵延遲確認 Timer
 _last_press_time = {"0X": 0.0, "0Y": 0.0}
 _is_executing = False                   # 避免在執行 I2C_Write 或換片重啟期間重複觸發
 _running = True
@@ -348,7 +343,7 @@ def reload_pipeline_services(source=""):
     try:
         print("\n" + "=" * 56, flush=True)
         print(
-            f"[{time.strftime('%H:%M:%S')}] [換片] 偵測到 {src_info}雙鍵 (0x + 0y) 同時按下！"
+            f"[{time.strftime('%H:%M:%S')}] [換片] 偵測到 {src_info}0y 訊號！"
             f"啟動換片重啟流程 ({' -> '.join(RELOAD_SERVICES)})...",
             flush=True,
         )
@@ -420,74 +415,28 @@ def reload_pipeline_services(source=""):
             _is_executing = False
 
 
-def execute_single_action(key, source=""):
-    """時間窗口到期，確認為單鍵操作"""
-    global _pending_key, _pending_source, _timer, _is_executing
-
-    with _lock:
-        if not _running or _is_executing or _pending_key != key:
-            return
-        _pending_key = None
-        _pending_source = None
-        _timer = None
-        if key == "0X":
-            _is_executing = True
-
-    src_str = f"[{source}] " if source else ""
-    if key == "0X":
-        print(f"[{time.strftime('%H:%M:%S')}] {src_str}偵測到單按 0x 訊號 -> 準備執行 I2C_Write fd", flush=True)
-        threading.Thread(target=run_i2c_write_fd, args=(source,), daemon=True).start()
-    elif key == "0Y":
-        print(f"[{time.strftime('%H:%M:%S')}] {src_str}收到單按 0y (略過)", flush=True)
-
-
 def handle_token(tok, source=""):
-    """處理接收到的 0x / 0y 信號 (支援多 port 統一彙整與同時按判定)"""
-    global _pending_key, _pending_source, _timer, _is_executing
+    """處理接收到的 0x / 0y 信號"""
+    global _is_executing
     t = tok.strip().upper()
     if t not in ("0X", "0Y"):
         return
 
     now = time.monotonic()
-    trigger_reload_source = None
-
     with _lock:
-        if _is_executing:
+        if not _running or _is_executing:
             return
         if now - _last_press_time.get(t, 0.0) < DEBOUNCE_S:
             return
         _last_press_time[t] = now
+        _is_executing = True
 
-        # 若時間窗口內已有另一個暫存鍵 -> 判定為「0x + 0y 同時按下」
-        if _pending_key and _pending_key != t:
-            if _timer:
-                _timer.cancel()
-                _timer = None
-            prev_source = _pending_source
-            _pending_key = None
-            _pending_source = None
-            _is_executing = True
-
-            if prev_source and source and prev_source != source:
-                trigger_reload_source = f"{prev_source} + {source}"
-            else:
-                trigger_reload_source = source or prev_source or ""
-        else:
-            # 尚未湊齊雙鍵：開啟 / 重置時間窗口計時器，待視窗到期確認是否為單鍵
-            if _timer:
-                _timer.cancel()
-            _pending_key = t
-            _pending_source = source
-            _timer = threading.Timer(CHORD_WINDOW_S, execute_single_action, args=(t, source))
-            _timer.daemon = True
-            _timer.start()
-
-    if trigger_reload_source is not None:
-        threading.Thread(
-            target=reload_pipeline_services,
-            args=(trigger_reload_source,),
-            daemon=True,
-        ).start()
+    src_str = f"[{source}] " if source else ""
+    if t == "0X":
+        print(f"[{time.strftime('%H:%M:%S')}] {src_str}偵測到 0x 訊號 -> 準備執行 I2C_Write fd", flush=True)
+        threading.Thread(target=run_i2c_write_fd, args=(source,), daemon=True).start()
+    else:
+        threading.Thread(target=reload_pipeline_services, args=(source,), daemon=True).start()
 
 
 # ---------- 序列埠搜尋與多執行緒監聽 ----------
@@ -574,20 +523,15 @@ def main():
     print("=" * 60, flush=True)
     print("=== S06 0x / 0y 訊號監聽器已啟動 ===", flush=True)
     print("    來源: 04d8:003f / /dev/ttyACM* (支援單/雙片與熱插拔)", flush=True)
-    print("    單按 0x       : 取得 FT4222 鎖 -> 執行 I2C_Write fd -> 顯示 test/999.bmp", flush=True)
-    print("    單按 0y       : 略過", flush=True)
-    print(f"    同時按 0x + 0y: 換片重啟 ({' -> '.join(RELOAD_SERVICES)})", flush=True)
+    print("    0x  : 取得 FT4222 鎖 -> 執行 I2C_Write fd -> 顯示 test/999.bmp", flush=True)
+    print(f"    0y  : 換片重啟 ({' -> '.join(RELOAD_SERVICES)})", flush=True)
     print("=" * 60, flush=True)
 
     active_threads = {}
 
     def sig_handler(signum, frame):
-        global _running, _timer
+        global _running
         _running = False
-        with _lock:
-            if _timer:
-                _timer.cancel()
-                _timer = None
         print("\n接收到終止信號，正在關閉所有監聽連線...", flush=True)
 
     signal.signal(signal.SIGINT, sig_handler)
