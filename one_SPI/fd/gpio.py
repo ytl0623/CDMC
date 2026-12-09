@@ -29,6 +29,9 @@ VIEWER_PORT = 18888
 # ---------- 參數設定 ----------
 DEBOUNCE_S = 0.15            # 單鍵防彈跳時間 (秒)
 CHORD_WINDOW_S = 0.10        # 判定同時按的時間窗口 (秒)
+RELOAD_WAIT_TIMEOUT_S = 15.0 # 等待新 viewer.py 就緒的最大秒數 (防卡死)
+RELOAD_POLL_INTERVAL_S = 0.1 # 輪詢間隔 (秒)
+RELOAD_STABLE_S = 0.2        # 確認新實例穩定監聽的最短時間 (秒)
 
 # 狀態管理
 _lock = threading.Lock()
@@ -56,6 +59,90 @@ def send_viewer_cmd(cmd):
         return False
 
 
+def get_fd_service_state():
+    """取得 fd.service 的 (MainPID, ActiveState, SubState)；失敗時回傳 (None, None, None)"""
+    try:
+        out = subprocess.check_output(
+            [
+                "systemctl", "show", "fd.service",
+                "-p", "MainPID", "-p", "ActiveState", "-p", "SubState",
+                "--no-pager",
+            ],
+            text=True,
+            timeout=1.5,
+            stderr=subprocess.DEVNULL,
+        )
+        info = {}
+        for line in out.strip().splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                info[k.strip()] = v.strip()
+        return info.get("MainPID"), info.get("ActiveState"), info.get("SubState")
+    except Exception:
+        return None, None, None
+
+
+def is_viewer_ipc_ready(timeout=0.15):
+    """測試 viewer.py IPC Port (127.0.0.1:18888) 是否已開始監聽"""
+    try:
+        with socket.create_connection((VIEWER_HOST, VIEWER_PORT), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def wait_for_viewer_ready(old_pid, timeout_s=RELOAD_WAIT_TIMEOUT_S):
+    """
+    輪詢等待新的 viewer.py 啟動完成並重新監聽 Port 18888。
+    優先比對 fd.service 的 MainPID 變更；若無法查詢 systemd，則退回偵測 IPC 斷線後重連。
+    回傳 (ready: bool, elapsed: float, new_pid: str | None)
+    """
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    use_pid = old_pid is not None
+    seen_down = False
+    ready_pid = None
+    ready_since = None
+
+    while _running and time.monotonic() < deadline:
+        now = time.monotonic()
+        if use_pid:
+            pid, active, sub = get_fd_service_state()
+            if pid is None:
+                # 無法查詢 systemctl，改用 IPC 斷線重連偵測
+                use_pid = False
+                ready_pid = None
+                ready_since = None
+                continue
+
+            if pid != "0" and pid != old_pid and active == "active" and sub == "running":
+                if is_viewer_ipc_ready():
+                    if ready_pid != pid:
+                        ready_pid = pid
+                        ready_since = now
+                    elif now - ready_since >= RELOAD_STABLE_S:
+                        return True, now - t0, pid
+                else:
+                    ready_pid = None
+                    ready_since = None
+            else:
+                ready_pid = None
+                ready_since = None
+        else:
+            if not is_viewer_ipc_ready():
+                seen_down = True
+                ready_since = None
+            elif seen_down:
+                if ready_since is None:
+                    ready_since = now
+                elif now - ready_since >= RELOAD_STABLE_S:
+                    return True, now - t0, None
+
+        time.sleep(RELOAD_POLL_INTERVAL_S)
+
+    return False, time.monotonic() - t0, None
+
+
 def reload_pipeline_services(source=""):
     """換片程序：依序重新執行三項服務 (init -> auto_pipeline -> fd)"""
     global _is_reloading
@@ -64,48 +151,84 @@ def reload_pipeline_services(source=""):
             return
         _is_reloading = True
 
-    src_info = f"來自 {source} " if source else ""
-    print("\n" + "=" * 56, flush=True)
-    print(f"[{time.strftime('%H:%M:%S')}] [換片] 偵測到 {src_info}雙鍵同時按下！啟動換片重啟流程...", flush=True)
-    print("=" * 56, flush=True)
+    try:
+        src_info = f"來自 {source} " if source else ""
+        print("\n" + "=" * 56, flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}] [換片] 偵測到 {src_info}雙鍵同時按下！啟動換片重啟流程...", flush=True)
+        print("=" * 56, flush=True)
 
-    # 1. 優先嘗試通知 viewer.py (可於畫面上顯示 OSD 提示並由 systemd-run 執行)
-    if send_viewer_cmd("RELOAD"):
-        print(f"[{time.strftime('%H:%M:%S')}] 已通知 viewer.py 觸發換片重啟流程", flush=True)
-        time.sleep(5)
-    else:
-        # 2. 若 viewer 未運行或未回應，由 gpio.py 本身直接調用 systemctl 執行
-        services = ["init.service", "auto_pipeline.service", "fd.service"]
-        is_root = getattr(os, "geteuid", lambda: 1)() == 0
+        # 先記下重啟前 fd.service 的 MainPID，供後續確認新 viewer.py 已啟動就緒
+        old_pid, _, _ = get_fd_service_state()
 
-        for s in services:
-            print(f"[{time.strftime('%H:%M:%S')}] 正在重啟: {s} ...", flush=True)
-            cmd = ["systemctl", "restart", s]
-            if not is_root:
-                cmd.insert(0, "sudo")
+        # 1. 優先嘗試通知 viewer.py (可於畫面上顯示 OSD 提示並由 systemd-run 執行)
+        if send_viewer_cmd("RELOAD"):
+            print(
+                f"[{time.strftime('%H:%M:%S')}] 已通知 viewer.py 觸發換片重啟流程"
+                f" (舊 PID={old_pid})，輪詢等待新畫面就緒...",
+                flush=True,
+            )
+            ready, elapsed, new_pid = wait_for_viewer_ready(old_pid)
+            if ready:
+                pid_info = f" (新 PID={new_pid})" if new_pid else ""
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] 新 viewer.py 已就緒{pid_info}，耗時 {elapsed:.2f} 秒",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] [警告] 等待新 viewer.py 就緒逾時 ({elapsed:.2f} 秒)，強制恢復按鍵監聽",
+                    flush=True,
+                )
+        else:
+            # 2. 若 viewer 未運行或未回應，由 gpio.py 本身直接調用 systemctl 執行
+            services = ["init.service", "auto_pipeline.service", "fd.service"]
+            is_root = getattr(os, "geteuid", lambda: 1)() == 0
+            all_ok = True
 
-            try:
-                subprocess.run(cmd, check=True)
-                print(f"[{time.strftime('%H:%M:%S')}] -> {s} 執行成功", flush=True)
-            except subprocess.CalledProcessError as e:
-                print(f"[{time.strftime('%H:%M:%S')}] [錯誤] {s} 重啟失敗 (退出碼 {e.returncode})", flush=True)
-                break
-            except Exception as e:
-                print(f"[{time.strftime('%H:%M:%S')}] [例外] 重啟 {s} 時發生錯誤: {e}", flush=True)
-                break
+            for s in services:
+                print(f"[{time.strftime('%H:%M:%S')}] 正在重啟: {s} ...", flush=True)
+                cmd = ["systemctl", "restart", s]
+                if not is_root:
+                    cmd.insert(0, "sudo")
 
-    # 清空所有活躍序列埠的緩衝區
-    with _serials_lock:
-        for s in _active_serials.values():
-            try:
-                s.reset_input_buffer()
-            except Exception:
-                pass
+                try:
+                    subprocess.run(cmd, check=True)
+                    print(f"[{time.strftime('%H:%M:%S')}] -> {s} 執行成功", flush=True)
+                except subprocess.CalledProcessError as e:
+                    print(f"[{time.strftime('%H:%M:%S')}] [錯誤] {s} 重啟失敗 (退出碼 {e.returncode})", flush=True)
+                    all_ok = False
+                    break
+                except Exception as e:
+                    print(f"[{time.strftime('%H:%M:%S')}] [例外] 重啟 {s} 時發生錯誤: {e}", flush=True)
+                    all_ok = False
+                    break
 
-    print(f"[{time.strftime('%H:%M:%S')}] [換片] 重啟流程結束，恢復按鍵監聽。\n", flush=True)
-    time.sleep(1)
-    with _lock:
-        _is_reloading = False
+            if all_ok:
+                ready, elapsed, new_pid = wait_for_viewer_ready(old_pid)
+                if ready:
+                    pid_info = f" (新 PID={new_pid})" if new_pid else ""
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] 新 viewer.py 已就緒{pid_info}，等待 {elapsed:.2f} 秒",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] [警告] 等待新 viewer.py 就緒逾時 ({elapsed:.2f} 秒)，強制恢復按鍵監聽",
+                        flush=True,
+                    )
+
+        # 清空所有活躍序列埠的緩衝區
+        with _serials_lock:
+            for s in _active_serials.values():
+                try:
+                    s.reset_input_buffer()
+                except Exception:
+                    pass
+
+        print(f"[{time.strftime('%H:%M:%S')}] [換片] 重啟流程結束，立即恢復按鍵監聽。\n", flush=True)
+    finally:
+        with _lock:
+            _is_reloading = False
 
 
 def execute_single_action(key, source=""):

@@ -19,6 +19,7 @@ if [ -t 1 ]; then
     YELLOW='\033[1;33m'
     BLUE='\033[0;34m'
     CYAN='\033[0;36m'
+    GRAY='\033[0;90m'
     BOLD='\033[1m'
     RESET='\033[0m'
 else
@@ -27,6 +28,7 @@ else
     YELLOW=''
     BLUE=''
     CYAN=''
+    GRAY=''
     BOLD=''
     RESET=''
 fi
@@ -58,14 +60,16 @@ print_service_line() {
 
     # 狀態字串著色
     local status_display
-    if [ "$active_state" = "active" ]; then
+    if [ "$active_state" = "active" ] && [ "$sub_state" = "running" ]; then
+        status_display="${YELLOW}● active (${sub_state})${RESET}"
+    elif [ "$active_state" = "active" ]; then
         status_display="${GREEN}● active (${sub_state})${RESET}"
     elif [ "$active_state" = "activating" ] || [ "$active_state" = "reloading" ]; then
-        status_display="${YELLOW}▲ ${active_state} (${sub_state})${RESET}"
+        status_display="${CYAN}▲ ${active_state} (${sub_state})${RESET}"
     elif [ "$active_state" = "failed" ]; then
         status_display="${RED}✖ failed (${sub_state})${RESET}"
     elif [ "$active_state" = "inactive" ] && [ "$installed" = "Yes" ]; then
-        status_display="${YELLOW}○ inactive (${sub_state})${RESET}"
+        status_display="${GRAY}○ inactive (${sub_state})${RESET}"
     else
         status_display="${RED}? not-installed${RESET}"
     fi
@@ -86,9 +90,14 @@ print_service_line() {
         enabled_color="${RED}"
     fi
 
-    # 格式化輸出表格行
-    printf " %-28s %-25s %-24s ${installed_color}%-6s${RESET} ${enabled_color}%-13s${RESET} %b\n" \
-           "${svc}" "${source}" "${dep}" "${installed}" "${enabled}" "${status_display}"
+    # 格式化輸出表格行 (running 整行以黃色高亮顯示)
+    if [ "$active_state" = "active" ] && [ "$sub_state" = "running" ]; then
+        printf " ${YELLOW}%-28s %-25s %-24s %-6s %-13s ● active (%s)${RESET}\n" \
+               "${svc}" "${source}" "${dep}" "${installed}" "${enabled}" "${sub_state}"
+    else
+        printf " %-28s %-25s %-24s ${installed_color}%-6s${RESET} ${enabled_color}%-13s${RESET} %b\n" \
+               "${svc}" "${source}" "${dep}" "${installed}" "${enabled}" "${status_display}"
+    fi
 }
 
 # 取得單一服務狀態資訊並輸出 (保留向後相容介面)
@@ -156,22 +165,25 @@ show_report() {
         sub_state=$(systemctl show "${svc}" --property=SubState --value 2>/dev/null || echo "unknown")
 
         # 4. 運行狀態排序權重 (Rank)
-        # 1: active (運行中)
-        # 2: activating / reloading (啟動中)
-        # 3: failed (異常)
-        # 4: inactive (未運行 / 停止)
-        # 5: not-installed / unknown (未安裝)
-        local rank=5
-        if [ "$active_state" = "active" ]; then
+        # 1: active (running) (正在運行 -> 置頂)
+        # 2: active (其他，如 exited)
+        # 3: activating / reloading (啟動中)
+        # 4: failed (異常)
+        # 5: inactive (未運行 / 停止)
+        # 6: not-installed / unknown (未安裝)
+        local rank=6
+        if [ "$active_state" = "active" ] && [ "$sub_state" = "running" ]; then
             rank=1
-        elif [ "$active_state" = "activating" ] || [ "$active_state" = "reloading" ]; then
+        elif [ "$active_state" = "active" ]; then
             rank=2
-        elif [ "$active_state" = "failed" ]; then
+        elif [ "$active_state" = "activating" ] || [ "$active_state" = "reloading" ]; then
             rank=3
-        elif [ "$active_state" = "inactive" ] && [ "$installed" = "Yes" ]; then
+        elif [ "$active_state" = "failed" ]; then
             rank=4
-        else
+        elif [ "$active_state" = "inactive" ] && [ "$installed" = "Yes" ]; then
             rank=5
+        else
+            rank=6
         fi
 
         local idx_str

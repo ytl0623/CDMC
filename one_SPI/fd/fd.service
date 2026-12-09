@@ -18,7 +18,7 @@ Environment="LD_LIBRARY_PATH=/home/auo/Desktop/CDMC/one_SPI"
 ExecStart=/usr/bin/python3 /home/auo/Desktop/CDMC/one_SPI/fd/viewer.py
 
 Restart=on-failure
-RestartSec=3
+RestartSec=0.3
 StandardOutput=journal
 StandardError=journal
 

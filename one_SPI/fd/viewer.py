@@ -12,7 +12,7 @@
 #   鍵盤快捷鍵：
 #     ← / →          : 切換上一張 / 下一張圖片
 #     空白鍵 (Space) : 播放 / 暫停自動輪播
-#     Ctrl / Tab / b : 顯示 / 隱藏控制 bar (預設關閉)
+#     Ctrl / Tab / b : 已停用（系統無鍵盤滑鼠，關閉控制面板與 Tab 功能）
 #     c              : 切換顯示 / 隱藏鼠標 (預設隱藏)
 #     F5             : 換片重啟
 #     F11            : 切換全螢幕
@@ -562,6 +562,8 @@ class FDFullscreenApp:
         self.one_spi_dir = os.path.abspath(os.path.join(self.fd_dir, ".."))
 
         self._running = True
+        self._is_reloading = False
+        self._reload_reset_job = None
         self.server_sock = None
         self.current_bmp_photo = None
         self.current_filename = None
@@ -593,12 +595,13 @@ class FDFullscreenApp:
         self.root.bind("<r>", lambda e: self.trigger_reload_pipeline())
         self.root.bind("<R>", lambda e: self.trigger_reload_pipeline())
 
-        # 控制列 (bar / 面板) 顯示與隱藏
-        self.root.bind("<Control_L>", self.toggle_panel)
-        self.root.bind("<Control_R>", self.toggle_panel)
-        self.root.bind("<b>", lambda e: self.toggle_panel())
-        self.root.bind("<B>", lambda e: self.toggle_panel())
-        self.root.bind("<Tab>", lambda e: self.toggle_panel())
+        # 控制列 (bar / 面板) 與 Tab 功能已停用（系統不接滑鼠與鍵盤）
+        self.root.bind("<Control_L>", lambda e: "break")
+        self.root.bind("<Control_R>", lambda e: "break")
+        self.root.bind("<b>", lambda e: "break")
+        self.root.bind("<B>", lambda e: "break")
+        self.root.bind("<Tab>", lambda e: "break")
+        self.root.bind("<ISO_Left_Tab>", lambda e: "break")
 
         # 鍵盤切換鼠標顯示 / 隱藏 (c / C)
         self.root.bind("<c>", self.toggle_cursor)
@@ -616,10 +619,14 @@ class FDFullscreenApp:
 
         self.image_label = tk.Label(root, bg="#000000")
         self.image_label.place(x=0, y=0, relwidth=1, relheight=1)
+        # 系統不接滑鼠與鍵盤，停用滑鼠點擊喚出控制面板
         for target in (self.root, self.image_label):
-            target.bind("<Button-1>", self.on_bg_click)
-            target.bind("<Double-Button-1>", self.on_bg_click)
-            target.bind("<Button-3>", self.on_bg_right_click)
+            target.bind("<Button-1>", lambda e: "break")
+            target.bind("<Double-Button-1>", lambda e: "break")
+            target.bind("<Button-3>", lambda e: "break")
+
+        # 換片重啟瞬間切黑用的全螢幕遮罩
+        self.blackout_frame = tk.Frame(self.root, bg="#000000", cursor="none")
 
         # 螢幕 OSD 浮動提示標籤（bar 關閉時提供即時視覺回饋）
         self.osd_label = tk.Label(
@@ -643,14 +650,11 @@ class FDFullscreenApp:
         self.panel_w, self.panel_h = 520, 280 + rows * 36
 
         self._build_panel()
-        if hide_panel:
-            # bar 預設關閉（隱藏控制面板）
-            self.control_frame.place_forget()
-            self.is_panel_visible = False
-            if self.hide_cursor:
-                self.set_cursor_visible(False)
-        else:
-            self.set_cursor_visible(True)
+        # 強制關閉控制面板 (Tab / bar 功能已停用)
+        self.control_frame.place_forget()
+        self.is_panel_visible = False
+        if self.hide_cursor:
+            self.set_cursor_visible(False)
 
         if not initial_target and self.patterns:
             initial_target = self.patterns[0][1]
@@ -816,6 +820,8 @@ class FDFullscreenApp:
 
     # ---------- OSD 浮動提示 ----------
     def show_osd(self, text, duration_ms=1500, fg="#5fd38d"):
+        if self._is_reloading:
+            return
         if self._osd_job:
             try:
                 self.root.after_cancel(self._osd_job)
@@ -840,10 +846,61 @@ class FDFullscreenApp:
             except Exception:
                 pass
 
+    def _reset_reloading_state(self):
+        """逾時防呆：若服務重啟失敗未重啟 fd.service，解除鎖定避免永遠卡在黑畫面"""
+        self._reload_reset_job = None
+        self._is_reloading = False
+        self.blackout_frame.place_forget()
+
     def trigger_reload_pipeline(self):
-        """觸發換片重啟流程：依序重新執行 init.service -> auto_pipeline.service -> fd.service"""
-        self.show_osd("🔄 換片重啟中 (init ➔ auto_pipeline ➔ fd)...", duration_ms=6000, fg="#4d9cff")
-        self.root.update_idletasks()
+        """觸發換片重啟流程：瞬間切全黑畫面，再依序重新執行 init.service -> auto_pipeline.service -> fd.service"""
+        if self._is_reloading:
+            return
+        self._is_reloading = True
+
+        # 1. 停止自動輪播、OSD 計時器與待執行的 DBV 寫入，避免重啟期間畫面跳回或搶佔 FT4222
+        self._cancel_auto()
+        with self._dbv_lock:
+            self._pending_dbv_level = None
+            self._force_dbv = False
+            self._dbv_event.clear()
+        if self._osd_job:
+            try:
+                self.root.after_cancel(self._osd_job)
+            except Exception:
+                pass
+            self._osd_job = None
+
+        # 2. 隱藏 OSD、控制面板、游標，並清除目前 Pattern
+        self.osd_label.place_forget()
+        if self.is_panel_visible:
+            self.control_frame.place_forget()
+            self.is_panel_visible = False
+        self.set_cursor_visible(False)
+        cur_fname = (self.current_filename or "").lower()
+        self.image_label.configure(image="", bg="#000000")
+        self.current_bmp_photo = None
+
+        # 3. 瞬間切全黑畫面並強制刷新 X11 (若原本正好停在純黑圖 6/17/25.bmp，短閃暗灰 80ms 再轉純黑)
+        if cur_fname in ("6.bmp", "17.bmp", "25.bmp"):
+            self.blackout_frame.configure(bg="#404040")
+            self.blackout_frame.place(x=0, y=0, relwidth=1, relheight=1)
+            self.blackout_frame.lift()
+            self.root.update()
+            time.sleep(0.08)
+
+        self.blackout_frame.configure(bg="#000000")
+        self.blackout_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        self.blackout_frame.lift()
+        self.root.update()
+
+        # 防呆：與 gpio.py 的 15 秒等待逾時對齊
+        if self._reload_reset_job:
+            try:
+                self.root.after_cancel(self._reload_reset_job)
+            except Exception:
+                pass
+        self._reload_reset_job = self.root.after(15000, self._reset_reloading_state)
 
         reload_cmd = (
             "systemctl restart init.service && "
@@ -852,6 +909,8 @@ class FDFullscreenApp:
         )
 
         def worker():
+            # 預留 50ms (120Hz 約 6 幀)，確保 X11_GPU_cal_DP_module 已將全黑幀刷滿 DRM buffer
+            time.sleep(0.05)
             print("[Viewer] 換片重啟流程觸發...", flush=True)
             is_root = getattr(os, "geteuid", lambda: 1)() == 0
             run_cmd = ["systemd-run", "--collect", "/bin/bash", "-c", reload_cmd]
@@ -883,12 +942,14 @@ class FDFullscreenApp:
                 self._pending_dbv_level = None
                 self._force_dbv = False
                 self._dbv_event.clear()
-            if target is not None:
+            if target is not None and not self._is_reloading:
                 if force or (target != self._last_hardware_level):
                     if self.dbv.apply_level(target):
                         self._last_hardware_level = target
 
     def set_brightness_level(self, level, user_triggered=False, force=False):
+        if self._is_reloading:
+            return "break"
         level = max(1, min(LEVEL_COUNT, int(level)))
         self.brightness_level = level
         self.highlight_dbv_buttons(level)
@@ -975,6 +1036,8 @@ class FDFullscreenApp:
             self.auto_status_label.config(text="❚❚ 已暫停", fg=MUTED)
 
     def set_auto_play(self, on):
+        if self._is_reloading:
+            return
         self.auto_play = bool(on)
         self._update_play_ui()
         self._schedule_next()
@@ -982,6 +1045,8 @@ class FDFullscreenApp:
         self.show_osd(status_txt, duration_ms=1200, fg="#5fd38d" if self.auto_play else MUTED)
 
     def toggle_auto_play(self, event=None):
+        if self._is_reloading:
+            return "break"
         self.set_auto_play(not self.auto_play)
         return "break"
 
@@ -992,6 +1057,8 @@ class FDFullscreenApp:
 
     def show_external(self, target):
         """外部（命令列 / IPC）指定特定圖片：暫停輪播，停在該圖"""
+        if self._is_reloading:
+            return False
         self.set_auto_play(False)
         ok = self.show_bmp(target)
         if ok and self.current_filename:
@@ -1027,41 +1094,30 @@ class FDFullscreenApp:
         return "break"
 
     def toggle_panel(self, event=None):
-        if self.is_panel_visible:
-            self.panel_x, self.panel_y = self.control_frame.winfo_x(), self.control_frame.winfo_y()
-            self.control_frame.place_forget()
-            if self.hide_cursor:
-                self.set_cursor_visible(False)
-        else:
-            self.control_frame.place(x=self.panel_x, y=self.panel_y,
-                                     width=self.panel_w, height=self.panel_h)
-            self.control_frame.lift()
-            self.set_cursor_visible(True)
-        self.is_panel_visible = not self.is_panel_visible
+        """控制面板 (Tab / bar) 已停用"""
+        self.control_frame.place_forget()
+        self.is_panel_visible = False
+        if self.hide_cursor:
+            self.set_cursor_visible(False)
         return "break"
 
     def show_panel(self):
-        if not self.is_panel_visible:
-            self.toggle_panel()
-        self.control_frame.lift()
-        self.set_cursor_visible(True)
+        """控制面板 (Tab / bar) 已停用"""
+        self.control_frame.place_forget()
+        self.is_panel_visible = False
+        if self.hide_cursor:
+            self.set_cursor_visible(False)
 
     def hide_panel(self):
-        if self.is_panel_visible:
-            self.toggle_panel()
+        self.control_frame.place_forget()
+        self.is_panel_visible = False
         if self.hide_cursor:
             self.set_cursor_visible(False)
 
     def on_bg_click(self, event=None):
-        self._ensure_focus()
-        if not self.is_panel_visible:
-            self.show_panel()
-            return "break"
+        return "break"
 
     def on_bg_right_click(self, event=None):
-        if event and str(event.widget).startswith(str(self.control_frame)):
-            return
-        self.toggle_panel()
         return "break"
 
     def toggle_fullscreen(self, event=None):
@@ -1069,7 +1125,7 @@ class FDFullscreenApp:
         return "break"
 
     def step_pattern(self, direction):
-        if not self.patterns:
+        if self._is_reloading or not self.patterns:
             return "break"
         cur_idx = None
         if self.current_filename:
@@ -1119,6 +1175,8 @@ class FDFullscreenApp:
         self.preview_text.configure(bg=preview_bg, fg=fg, text=f"{label_name}  ({fname})")
 
     def show_bmp(self, target):
+        if self._is_reloading:
+            return False
         ok = self._show_bmp_impl(target)
         # 不論成功與否都重新計時，載入失敗的圖會在下一輪被跳過
         self._schedule_next()
@@ -1166,6 +1224,12 @@ class FDFullscreenApp:
     def on_close(self):
         self._running = False
         self._cancel_auto()
+        if self._reload_reset_job:
+            try:
+                self.root.after_cancel(self._reload_reset_job)
+            except Exception:
+                pass
+            self._reload_reset_job = None
         with self._dbv_lock:
             self._dbv_event.set()
         if self.server_sock:
